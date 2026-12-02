@@ -229,5 +229,15 @@ public class Utils {
         }
         catch(Exception e){
         }
+        try{
+            Intent it=new Intent(Intent.ACTION_VIEW);
+            it.addCategory(Intent.CATEGORY_DEFAULT);
+            it.setType("vnd.android.document/root");
+            it.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity.startActivity(it);
+            return;
+        }
+        catch(Exception e){
+        }
     }
 }

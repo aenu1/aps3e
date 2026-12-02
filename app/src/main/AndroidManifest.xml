@@ -18,6 +18,7 @@
 	<application android:label="@string/app_name"
 		android:name="aenu.aps3e.Application"
 		android:allowNativeHeapPointerTagging="false"
+		android:enableOnBackInvokedCallback="false"
 		android:supportsRtl="true"
 		android:theme="@style/AppTheme"
 		android:icon="@drawable/app_icon"

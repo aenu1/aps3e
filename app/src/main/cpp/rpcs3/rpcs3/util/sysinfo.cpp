@@ -469,7 +469,9 @@ bool utils::has_sve2()
 {
 	static const bool g_value = []() -> bool
 	{
-#if defined(__linux__)
+#if defined(__ANDROID__)
+        return false;
+#elif defined(__linux__)
 		return (getauxval(AT_HWCAP2) & HWCAP2_SVE2) != 0;
 #elif defined(__APPLE__)
 		int val = 0;
