@@ -62,7 +62,10 @@
  */
 /* _mm_min|max_ps|ss|pd|sd */
 #ifndef SSE2NEON_PRECISE_MINMAX
-#define SSE2NEON_PRECISE_MINMAX (0)
+// Enabled by default: x86 MAXPS/MINPS return the second operand when the first is
+// NaN, while NEON FMAX/FMIN propagate NaN. The vbsl-based precise forms match
+// x86 exactly, which the emulated SPU/RSX code (written against SSE) relies on.
+#define SSE2NEON_PRECISE_MINMAX (1)
 #endif
 /* _mm_rcp_ps and _mm_div_ps */
 #ifndef SSE2NEON_PRECISE_DIV

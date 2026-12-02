@@ -136,7 +136,7 @@ public:
 	}
 
 	// Rebuild ubertrampoline for given identifier (first instruction)
-	spu_function_t rebuild_ubertrampoline(u32 id_inst);
+	spu_function_t rebuild_ubertrampoline(u32 id_inst, bool force = false);
 
 private:
 	friend class spu_cache;

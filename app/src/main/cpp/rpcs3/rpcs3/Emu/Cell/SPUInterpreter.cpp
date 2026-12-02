@@ -405,21 +405,28 @@ bool ROTI(spu_thread& spu, spu_opcode_t op)
 template <spu_exec_bit... Flags>
 bool ROTMI(spu_thread& spu, spu_opcode_t op)
 {
-	spu.gpr[op.rt] = _mm_srli_epi32(spu.gpr[op.ra], (0-op.i7) & 0x3f);
+	const u32 rotmi_shift = (0 - op.i7) & 0x3f; // 先提升：见 ROTMAI 注释
+	spu.gpr[op.rt] = _mm_srli_epi32(spu.gpr[op.ra], rotmi_shift);
 	return true;
 }
 
 template <spu_exec_bit... Flags>
 bool ROTMAI(spu_thread& spu, spu_opcode_t op)
 {
-	spu.gpr[op.rt] = _mm_srai_epi32(spu.gpr[op.ra], (0-op.i7) & 0x3f);
+	// 移位量必须先提升为局部常量：sse2neon 的 _mm_srai_epi32 宏会多次
+	// 文本展开 imm 表达式，直接内联 (0-op.i7)&0x3f 时 ARM64 会被错误
+	// 编译为恒 0 结果（实测 --oncase 最小复现）
+	const u32 shift = (0 - op.i7) & 0x3f;
+	const v128 res = _mm_srai_epi32(spu.gpr[op.ra], shift);
+	spu.gpr[op.rt] = res;
 	return true;
 }
 
 template <spu_exec_bit... Flags>
 bool SHLI(spu_thread& spu, spu_opcode_t op)
 {
-	spu.gpr[op.rt] = _mm_slli_epi32(spu.gpr[op.ra], op.i7 & 0x3f);
+	const u32 shli_shift = op.i7 & 0x3f; // 先提升：见 ROTMAI 注释
+	spu.gpr[op.rt] = _mm_slli_epi32(spu.gpr[op.ra], shli_shift);
 	return true;
 }
 
@@ -435,21 +442,24 @@ bool ROTHI(spu_thread& spu, spu_opcode_t op)
 template <spu_exec_bit... Flags>
 bool ROTHMI(spu_thread& spu, spu_opcode_t op)
 {
-	spu.gpr[op.rt] = _mm_srli_epi16(spu.gpr[op.ra], (0-op.i7) & 0x1f);
+	const u32 rothmi_shift = (0 - op.i7) & 0x1f; // 先提升：见 ROTMAI 注释
+	spu.gpr[op.rt] = _mm_srli_epi16(spu.gpr[op.ra], rothmi_shift);
 	return true;
 }
 
 template <spu_exec_bit... Flags>
 bool ROTMAHI(spu_thread& spu, spu_opcode_t op)
 {
-	spu.gpr[op.rt] = _mm_srai_epi16(spu.gpr[op.ra], (0-op.i7) & 0x1f);
+	const u32 rotmahi_shift = (0 - op.i7) & 0x1f; // 先提升：见 ROTMAI 注释
+	spu.gpr[op.rt] = _mm_srai_epi16(spu.gpr[op.ra], rotmahi_shift);
 	return true;
 }
 
 template <spu_exec_bit... Flags>
 bool SHLHI(spu_thread& spu, spu_opcode_t op)
 {
-	spu.gpr[op.rt] = _mm_slli_epi16(spu.gpr[op.ra], op.i7 & 0x1f);
+	const u32 shlhi_shift = op.i7 & 0x1f; // 先提升：见 ROTMAI 注释
+	spu.gpr[op.rt] = _mm_slli_epi16(spu.gpr[op.ra], shlhi_shift);
 	return true;
 }
 
@@ -1441,7 +1451,17 @@ bool DFTSV(spu_thread&, spu_opcode_t)
 template <spu_exec_bit... Flags>
 bool FCEQ(spu_thread& spu, spu_opcode_t op)
 {
-	spu.gpr[op.rt] = _mm_cmpeq_ps(spu.gpr[op.rb], spu.gpr[op.ra]);
+	// Flush denormal inputs to zero (SPU DAZ semantics).
+	// x86 relies on MXCSR DAZ for this, but NEON compares do not honor FPCR.FZ,
+	// so the flush must be explicit for identical behaviour on ARM64 (see FCGT).
+	const auto zero = _mm_set1_ps(0.f);
+	const auto all_exp_bits = _mm_castsi128_ps(_mm_set1_epi32(0x7f800000));
+	const auto denorm_a = _mm_cmpeq_ps(zero, _mm_and_ps(all_exp_bits, spu.gpr[op.ra]));
+	const auto denorm_b = _mm_cmpeq_ps(zero, _mm_and_ps(all_exp_bits, spu.gpr[op.rb]));
+	const auto final_a = _mm_andnot_ps(denorm_a, spu.gpr[op.ra]);
+	const auto final_b = _mm_andnot_ps(denorm_b, spu.gpr[op.rb]);
+
+	spu.gpr[op.rt] = _mm_cmpeq_ps(final_b, final_a);
 	return true;
 }
 
@@ -1491,8 +1511,16 @@ bool CEQH(spu_thread& spu, spu_opcode_t op)
 template <spu_exec_bit... Flags>
 bool FCMEQ(spu_thread& spu, spu_opcode_t op)
 {
+	// Flush denormal inputs to zero (SPU DAZ semantics), see FCEQ/FCGT notes.
+	const auto zero = _mm_set1_ps(0.f);
+	const auto all_exp_bits = _mm_castsi128_ps(_mm_set1_epi32(0x7f800000));
+	const auto denorm_a = _mm_cmpeq_ps(zero, _mm_and_ps(all_exp_bits, spu.gpr[op.ra]));
+	const auto denorm_b = _mm_cmpeq_ps(zero, _mm_and_ps(all_exp_bits, spu.gpr[op.rb]));
+	const auto final_a = _mm_andnot_ps(denorm_a, spu.gpr[op.ra]);
+	const auto final_b = _mm_andnot_ps(denorm_b, spu.gpr[op.rb]);
+
 	const auto mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
-	spu.gpr[op.rt] = _mm_cmpeq_ps(_mm_and_ps(spu.gpr[op.rb], mask), _mm_and_ps(spu.gpr[op.ra], mask));
+	spu.gpr[op.rt] = _mm_cmpeq_ps(_mm_and_ps(final_b, mask), _mm_and_ps(final_a, mask));
 	return true;
 }
 
@@ -1670,10 +1698,14 @@ bool BR(spu_thread& spu, spu_opcode_t op)
 template <spu_exec_bit... Flags>
 bool FSMBI(spu_thread& spu, spu_opcode_t op)
 {
-	const auto vsrc = _mm_set_epi32(0, 0, 0, op.i16);
-	const auto bits = _mm_shuffle_epi32(_mm_shufflelo_epi16(_mm_unpacklo_epi8(vsrc, vsrc), 0x50), 0x50);
-	const auto mask = _mm_set_epi8(-128, 64, 32, 16, 8, 4, 2, 1, -128, 64, 32, 16, 8, 4, 2, 1);
-	spu.gpr[op.rt] = _mm_cmpeq_epi8(_mm_and_si128(bits, mask), mask);
+	// b9: the SSE shuffle-chain (set_epi32/unpack/shuffle 0x50) computes all-zero
+	// for certain i16 values (observed i16=0xffcf on ARM) — replace with an
+	// explicit per-byte expansion which is endian/platform-proof.
+	v128 r{};
+	for (u32 i = 0; i < 16; i++)
+		if (op.i16 & (1u << i))
+			r._u8[i] = 0xff;
+	spu.gpr[op.rt] = r;
 	return true;
 }
 

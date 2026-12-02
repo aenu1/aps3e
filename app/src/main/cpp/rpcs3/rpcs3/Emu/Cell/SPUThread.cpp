@@ -1999,6 +1999,25 @@ void spu_thread::save(utils::serial& ar)
 
 void spu_thread::push_snr(u32 number, u32 value)
 {
+#if 0
+	// 诊断：PPU→SPU 信号通知写入记录（主 SPURS 组；退出路径的最后未知输入）
+	if (lv2_id == 0x100 || lv2_id == 0x1000100 || lv2_id == 0x2000100 || lv2_id == 0x3000100 || lv2_id == 0x200)
+	{
+		static atomic_t<u64> s_t2_snr{};
+		const u64 sn = s_t2_snr.fetch_add(1);
+		if (sn < 100)
+			spu_log.error("[T2] SNR lv2=%07x ch=%u value=%08x n=%llu pc=%05x", lv2_id, number, value, sn, pc);
+	}
+
+	// Diagnostic: PPU->SPU wake signal timing vs the boot handshake
+	{
+		static atomic_t<u64> s_t2_snr{};
+		if (s_t2_snr.fetch_add(1) < 200)
+		{
+			spu_log.error("T2EV SNR n=%llu lv2=%07x num=%u val=%08x", s_t2_snr.load() - 1, lv2_id, number, value);
+		}
+	}
+#endif
 	// Get channel
 	const auto channel = number & 1 ? &ch_snr2 : &ch_snr1;
 
@@ -2035,12 +2054,128 @@ void spu_thread::push_snr(u32 number, u32 value)
 	});
 }
 
-void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
-{
-	perf_meter<"DMA"_u32> perf_;
+	void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
+	{
+		perf_meter<"DMA"_u32> perf_;
 
-	const bool is_get = (args.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_START_MASK)) == MFC_GET_CMD;
+		const bool is_get = (args.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_START_MASK)) == MFC_GET_CMD;
 
+#if 0
+		// Diagnostic: the SPURS wanted-module descriptor source — the 0x6e8 check
+		// loop polls this until its high words match the LS record.
+		if (is_get && _this && (args.lsa & 0x3fff8) == 0x3ffe0 && args.size == 0x20)
+		{
+			static atomic_t<u64> s_t2_desc{};
+			const u64 dn = s_t2_desc.fetch_add(1);
+			if (dn < 300)
+			{
+				const u32* w = reinterpret_cast<const u32*>(vm::_ptr<u8>(args.eal));
+				spu_log.error("T2EV DESC n=%llu lv2=%07x pc=%05x w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+					dn, _this->lv2_id, _this->pc, be_t<u32>(w[0]), be_t<u32>(w[1]), be_t<u32>(w[2]), be_t<u32>(w[3]),
+					be_t<u32>(w[4]), be_t<u32>(w[5]), be_t<u32>(w[6]), be_t<u32>(w[7]));
+			}
+		}
+
+		// 诊断：joblet 区 GET（lsa=0x3fb00，512B）源内容采样——asmjit 快启动可能
+		// 在 PPU 发布 joblet 代码前就读到全零（竞态验证：源是否为 0）
+		if (is_get && _this && args.size == 0x200 && (args.lsa & 0x3ff00) == 0x3fb00)
+		{
+			static atomic_t<u64> s_t2_jl{};
+			const u64 jn = s_t2_jl.fetch_add(1);
+			if (jn < 40)
+			{
+				const u32* w = reinterpret_cast<const u32*>(vm::_ptr<u8>(args.eal));
+				spu_log.error("T2EV JLGET n=%llu lv2=%07x eal=%08x w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x nz=%d",
+					jn, _this->lv2_id, args.eal, be_t<u32>(w[0]), be_t<u32>(w[1]), be_t<u32>(w[2]), be_t<u32>(w[3]),
+					be_t<u32>(w[0x38]), be_t<u32>(w[0x39]), be_t<u32>(w[0x3a]), be_t<u32>(w[0x3b]),
+					w[0] | w[1] | w[2] | w[0x38] | w[0x39] | w[0x3a] | w[0x3b] ? 1 : 0);
+			}
+		}
+
+		// 诊断：扫描环条目 GET（lsa=0x36b00，16B）源内容采样——匹配判定依据的数据
+		if (is_get && _this && args.size == 0x10 && args.lsa == 0x36b00)
+		{
+			static atomic_t<u64> s_t2_ent{};
+			const u64 en = s_t2_ent.fetch_add(1);
+			if (en < 100)
+			{
+				const u32* w = reinterpret_cast<const u32*>(vm::_ptr<u8>(args.eal));
+				spu_log.error("T2EV ENTRY n=%llu lv2=%07x eal=%08x w=%08x,%08x,%08x,%08x",
+					en, _this->lv2_id, args.eal, be_t<u32>(w[0]), be_t<u32>(w[1]), be_t<u32>(w[2]), be_t<u32>(w[3]));
+			}
+		}
+
+		// 诊断：同逻辑点双解码器状态转储——首个 0xc40 描述符 GET 与首个 4×16KB 标志 PUT
+		// （两解码器都经过这两点），diff GPR 定位首个分歧寄存器（marker 文件门控）
+		if (_this && ((is_get && args.size == 0xc40 && args.lsa == 0x3eb80) || (!is_get && args.size == 0x4000 && args.lsa == 0x22d00)))
+		{
+			const char* dd = getenv("APS3E_DATA_DIR");
+			if (dd && ::access((std::string(dd) + "/t2_dump").c_str(), 0) == 0)
+			{
+				const bool is_desc = is_get;
+				static thread_local u32 s_t2_pt_dumped[2]{};
+				const u32 idx = is_desc ? 0 : 1;
+				if (!s_t2_pt_dumped[idx])
+				{
+					s_t2_pt_dumped[idx] = 1;
+					fs::file f(std::string(dd) + fmt::format("/t2pt_%s_%07x.bin", is_desc ? "desc" : "put", _this->lv2_id), fs::rewrite);
+					f.write(static_cast<const void*>(_this->gpr.data()), sizeof(_this->gpr));
+					f.write(_this->ls, SPU_LS_SIZE);
+					f.write(static_cast<const void*>(&_this->pc), sizeof(_this->pc));
+					spu_log.error("T2EV PTDUMP %s lv2=%07x pc=%05x", is_desc ? "DESC" : "PUT", _this->lv2_id, _this->pc);
+				}
+			}
+		}
+
+		// 诊断：工作负载描述符 GET（lsa=0x3eb80，0xc40B）源内容采样——分发入口点的来源，
+		// 对比解释器（读到真实描述符）与 asmjit（疑似全零）定性发布时机
+		if (is_get && _this && args.size == 0xc40 && (args.lsa & 0x3ff00) == 0x3eb00)
+		{
+			static atomic_t<u64> s_t2_desc2{};
+			const u64 dn2 = s_t2_desc2.fetch_add(1);
+			if (dn2 < 60)
+			{
+				const u32* w = reinterpret_cast<const u32*>(vm::_ptr<u8>(args.eal));
+				spu_log.error("T2EV DESC2 n=%llu lv2=%07x pc=%05x eal=%08x w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x nz=%d",
+					dn2, _this->lv2_id, _this->pc, args.eal,
+					be_t<u32>(w[0]), be_t<u32>(w[1]), be_t<u32>(w[2]), be_t<u32>(w[3]),
+					be_t<u32>(w[0x1c]), be_t<u32>(w[0x20]), be_t<u32>(w[0x24]), be_t<u32>(w[0x28]),
+					(w[0] | w[1] | w[2] | w[3] | w[0x1c] | w[0x20] | w[0x24] | w[0x28]) ? 1 : 0);
+			}
+		}
+
+		// 诊断：扫描环首条 GET（pc≈0x8140，两解码器同一逻辑点）触发一次性转储，
+		// 用于 asmjit 与解释器的 LS/GPR 同点对比
+		if (is_get && _this && _this->pc >= 0x8100 && _this->pc <= 0x8200 && args.size == 0x10)
+		{
+			static thread_local bool s_t2_scan_dumped{};
+			if (!s_t2_scan_dumped)
+			{
+				s_t2_scan_dumped = true;
+				const char* dir_env = getenv("APS3E_DATA_DIR");
+				if (dir_env && _this->lv2_id && ::access((std::string(dir_env) + "/t2_dump").c_str(), 0) == 0)
+				{
+					fs::file f(std::string(dir_env) + fmt::format("/t2scan_%07x.bin", _this->lv2_id), fs::rewrite);
+					f.write(static_cast<const void*>(_this->gpr.data()), sizeof(_this->gpr));
+					f.write(_this->ls, SPU_LS_SIZE);
+					f.write(static_cast<const void*>(&_this->pc), sizeof(_this->pc));
+					spu_log.error("T2EV SCANDUMP lv2=%07x pc=%05x", _this->lv2_id, _this->pc);
+				}
+			}
+		}
+
+		// Diagnostic: count large GETs into LS (module self-load class). Together
+		// with DISPCMP in dispatch() this shows whether SMC churn drives recompiles.
+		if (is_get && args.size >= 0x100 && _this)
+		{
+			static atomic_t<u64> s_bigget_n{};
+			const u64 n = ++s_bigget_n;
+			if (n % 64 == 0)
+			{
+				spu_log.error("BIGGET n=%llu lv2=%07x lsa=%05x size=%04x eal=%08x", n, _this->lv2_id, args.lsa, args.size, args.eal);
+			}
+		}
+#endif
 	u32 eal = args.eal;
 	u32 lsa = args.lsa & 0x3ffff;
 
@@ -2773,7 +2908,63 @@ plain_access:
 		std::memcpy(dump.data, is_get ? dst : src, std::min<u32>(args.size, 128));
 	}
 }
+#if 0
+// Diagnostic watchdog: periodic snapshot of every SPU thread (pc/state/reservation)
+// plus a one-shot PPU wait snapshot, so a wedged game shows where each processor sits.
+// 诊断：自转储请求（watchdog 写入 lv2_id，目标线程在 test_stopped 消费）
+atomic_t<u64> g_t2_dump_request{0};
 
+
+static void t2s_dump_spus(u32 round)
+{
+	idm::select<named_thread<spu_thread>>([](u32, spu_thread& spu)
+	{
+		const auto ev = spu.ch_events.load();
+		spu_log.error("T2EV SNAP lv2=%07x idx=%u pc=%05x blk=%u:%u state=%s raddr=%08x "
+			"tag_stat=%08x/%u tag_upd=%u snr1=%08x ev_mask=%08x ev_stat=%08x int_en=%u srr0=%05x",
+			spu.lv2_id, spu.index, spu.pc, spu.block_counter, spu.block_failure, spu.state.load(),
+			spu.raddr, spu.ch_tag_stat.get_value(), spu.ch_tag_stat.get_count(), static_cast<u32>(spu.ch_tag_upd),
+			spu.ch_snr1.get_value(), ev.mask, ev.events, spu.interrupts_enabled ? 1 : 0, spu.srr0);
+
+		// 注：CTX/FULL 转储会直接解引用 LS，对销毁中的线程不安全（曾导致
+		// watchdog 段错误杀死进程），已移除；仅保留字段级 SNAP。
+	});
+}
+
+static named_thread g_t2s_watchdog("T2 SPU Watchdog", []()
+{
+	u32 n = 0;
+	u32 stopped_rounds = 0;
+	bool seen_running = false;
+	for (;;)
+	{
+		// 启动握手前 200 轮用 100ms 粒度，之后 20s
+		thread_ctrl::wait_for(n < 200 ? 100'000 : 20'000'000);
+		if (Emu.IsStopped() || Emu.GetStatus() != system_state::running)
+		{
+			// 见过 running 之后连续 5 轮停止才退出（编译/加载阶段的暂态不算）；
+			// 未见过 running 则坚持等待（独立测试工具依赖此线程最终退出）
+			if (seen_running && ++stopped_rounds > 5)
+				break;
+			continue;
+		}
+		seen_running = true;
+		stopped_rounds = 0;
+		if (++n > 230)
+			continue;
+		t2s_dump_spus(n);
+
+		// 周期性 PPU 快照（每 30 轮≈3 秒）：主线程卡点定位
+		if (n % 30 == 0)
+		{
+			idm::select<named_thread<ppu_thread>>([](u32, ppu_thread& ppu)
+			{
+				spu_log.error("T2EV PPU id=%07x pc=%08x state=%s", ppu.id, ppu.cia, ppu.state.load());
+			});
+		}
+	}
+});
+#endif
 bool spu_thread::do_dma_check(const spu_mfc_cmd& args)
 {
 	const u32 mask = std::rotl<u32>(1, args.tag);
@@ -4222,6 +4413,54 @@ u32 evaluate_spin_optimization(std::span<u8> stats, u64 evaluate_time, const cfg
 
 bool spu_thread::process_mfc_cmd()
 {
+#if 0
+	// 诊断：早期自转储（MFC 命令流经此处，自身线程执行，安全）。
+	// 标记 <APS3E_DATA_DIR>/t2_dump 存在时，每线程一次性写 GPR+LS。
+	{
+		static atomic_t<u64> s_t2_dump_flag{};
+		static u64 s_t2_dump_chk{};
+		const u64 now_dump = get_system_time();
+		if (now_dump - s_t2_dump_chk > 500'000)
+		{
+			s_t2_dump_chk = now_dump;
+			const char* t2_dir = getenv("APS3E_DATA_DIR");
+			s_t2_dump_flag.store(t2_dir && ::access((std::string(t2_dir) + "/t2_dump").c_str(), 0) == 0);
+		}
+		if (s_t2_dump_flag.load() && lv2_id)
+		{
+			// 第 12 条 MFC 时转储：模块加载完成后、进入自旋前的最后 C++ 触点
+			static thread_local u32 s_t2_mfc_cnt{};
+			if (++s_t2_mfc_cnt == 12)
+			{
+				const char* dir_env = getenv("APS3E_DATA_DIR");
+				if (dir_env)
+				{
+					fs::file f(std::string(dir_env) + fmt::format("/t2dump_%07x.bin", lv2_id), fs::rewrite);
+					f.write(static_cast<const void*>(gpr.data()), sizeof(gpr));
+					f.write(ls, SPU_LS_SIZE);
+					f.write(static_cast<const void*>(&pc), sizeof(pc));
+					spu_log.error("T2EV DUMPED lv2=%07x pc=%05x", lv2_id, pc);
+				}
+			}
+		}
+	}
+
+	// Diagnostic: universal MFC command trace (all decoders pass through here).
+	// Bounded; logs the full DMA/atomic traffic around the SPURS module switch.
+	{
+		static atomic_t<u64> s_t2_mfc{};
+		const u64 mn = s_t2_mfc.fetch_add(1);
+		// 主 SPURS 内核 0x100 单独上限（追踪其 3s 后哨兵退出前的 DMA 模式）
+		static atomic_t<u64> s_t2_mfc100{};
+		const bool main_k0 = (lv2_id == 0x100);
+		const u64 mn100 = main_k0 ? s_t2_mfc100.fetch_add(1) : 0;
+		if (mn < 20000 || (main_k0 && mn100 < 80000))
+		{
+			spu_log.error("T2EV MFC n=%llu lv2=%07x pc=%05x cmd=%02x lsa=%05x eal=%08x size=%04x tag=%02x",
+				mn, lv2_id, pc, static_cast<u8>(ch_mfc_cmd.cmd), ch_mfc_cmd.lsa, ch_mfc_cmd.eal, ch_mfc_cmd.size, ch_mfc_cmd.tag);
+		}
+	}
+#endif
 	// Stall infinitely if MFC queue is full
 	while (mfc_size >= 16) [[unlikely]]
 	{
@@ -4278,7 +4517,21 @@ bool spu_thread::process_mfc_cmd()
 			raddr = last_faddr;
 			last_ftime = 0;
 			mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
-
+#if 0
+			// Diagnostic: guid-line GETLLAR contents (the data the SPURS kernel parses)
+			if ((addr & 0xfff00000) == 0x30100000u || (addr & 0xffff0000) == 0x00f00000u)
+			{
+				static atomic_t<u64> s_t2_gl{};
+				const u64 g2 = s_t2_gl.fetch_add(1);
+				if (g2 < 600)
+				{
+					const u32* w = reinterpret_cast<const u32*>(rdata);
+					spu_log.error("T2EV GETLLAR n=%llu lv2=%07x pc=%05x addr=%08x w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+						g2, lv2_id, pc, addr, be_t<u32>(w[0]), be_t<u32>(w[1]), be_t<u32>(w[2]), be_t<u32>(w[3]),
+						be_t<u32>(w[4]), be_t<u32>(w[5]), be_t<u32>(w[6]), be_t<u32>(w[7]));
+				}
+			}
+#endif
 			ch_atomic_stat.set_value(MFC_GETLLAR_SUCCESS);
 			return true;
 		}
@@ -4307,6 +4560,21 @@ bool spu_thread::process_mfc_cmd()
 				if (this_time % 128 == 0 && cmp_rdata(rdata, data))
 				{
 					mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
+#if 0
+			// Diagnostic: guid-line GETLLAR contents (the data the SPURS kernel parses)
+			if ((addr & 0xfff00000) == 0x30100000u || (addr & 0xffff0000) == 0x00f00000u)
+			{
+				static atomic_t<u64> s_t2_gl2{};
+				const u64 g2 = s_t2_gl2.fetch_add(1);
+				if (g2 < 600)
+				{
+					const u32* w = reinterpret_cast<const u32*>(rdata);
+					spu_log.error("T2EV GETLLAR n=%llu lv2=%07x pc=%05x addr=%08x w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+						g2, lv2_id, pc, addr, be_t<u32>(w[0]), be_t<u32>(w[1]), be_t<u32>(w[2]), be_t<u32>(w[3]),
+						be_t<u32>(w[4]), be_t<u32>(w[5]), be_t<u32>(w[6]), be_t<u32>(w[7]));
+				}
+			}
+#endif
 					ch_atomic_stat.set_value(MFC_GETLLAR_SUCCESS);
 
 					// Need to check twice for it to be accurate, the code is before and not after this check for:
@@ -4613,7 +4881,21 @@ bool spu_thread::process_mfc_cmd()
 		raddr = addr;
 		rtime = ntime;
 		mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
-
+#if 0
+			// Diagnostic: guid-line GETLLAR contents (the data the SPURS kernel parses)
+			if ((addr & 0xfff00000) == 0x30100000u || (addr & 0xffff0000) == 0x00f00000u)
+			{
+				static atomic_t<u64> s_t2_gl2{};
+				const u64 g2 = s_t2_gl2.fetch_add(1);
+				if (g2 < 600)
+				{
+					const u32* w = reinterpret_cast<const u32*>(rdata);
+					spu_log.error("T2EV GETLLAR n=%llu lv2=%07x pc=%05x addr=%08x w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+						g2, lv2_id, pc, addr, be_t<u32>(w[0]), be_t<u32>(w[1]), be_t<u32>(w[2]), be_t<u32>(w[3]),
+						be_t<u32>(w[4]), be_t<u32>(w[5]), be_t<u32>(w[6]), be_t<u32>(w[7]));
+				}
+			}
+#endif
 		ch_atomic_stat.set_value(MFC_GETLLAR_SUCCESS);
 
 		if (g_cfg.core.mfc_debug)
@@ -4739,7 +5021,24 @@ bool spu_thread::process_mfc_cmd()
 			}
 		}
 
-		if (do_putllc(ch_mfc_cmd))
+		const bool t2_pllc_ok = do_putllc(ch_mfc_cmd);
+#if 0
+		// Diagnostic: PUTLLC outcome on the SPURS guid lines (the boot handshake)
+		{
+			static atomic_t<u64> s_t2_pllc{};
+			const u64 t2n = s_t2_pllc.fetch_add(1);
+			if (t2n < 400 && (ch_mfc_cmd.eal & 0xffff0000) == 0x00f00000u || (t2n < 400 && (ch_mfc_cmd.eal & 0xfff00000) == 0x30100000u))
+			{
+				std::string st = fmt::format("T2EV PUTLLC n=%llu lv2=%07x pc=%05x eal=%08x ok=%d raddr=%08x rtime=%llx b73=%02x st=",
+					t2n, lv2_id, pc, ch_mfc_cmd.eal, t2_pllc_ok ? 1 : 0, raddr, static_cast<unsigned long long>(rtime), static_cast<u8>(rdata[0x73]));
+				for (u32 a = 0x1d0; a <= 0x200; a += 4) fmt::append(st, "%08x,", static_cast<u32>(_ref<be_t<u32>>(a)));
+				fmt::append(st, " hi=");
+				for (u32 a = 0x3ffb0; a <= 0x40000; a += 4) fmt::append(st, "%08x,", static_cast<u32>(_ref<be_t<u32>>(a)));
+				spu_log.error("%s", st);
+			}
+		}
+#endif
+		if (t2_pllc_ok)
 		{
 			ch_atomic_stat.set_value(MFC_PUTLLC_SUCCESS);
 
@@ -5404,8 +5703,57 @@ u32 spu_thread::get_ch_count(u32 ch)
 
 s64 spu_thread::get_ch_value(u32 ch)
 {
-	if (ch < 128) spu_log.trace("get_ch_value(ch=%s)", spu_ch_name[ch]);
+#if 0
+	// 诊断：RdEventStat(ch=0) 读取记录（主内核事件等待模式），前 60 条
+	if (ch == 0 && lv2_id == 0x100)
+	{
+		static atomic_t<u64> s_t2_ev{};
+		const u64 en = s_t2_ev.fetch_add(1);
+		if (en < 60)
+			spu_log.error("T2EV RDEVST lv2=%07x pc=%05x n=%llu mask=%08x events=%08x", lv2_id, pc, en,
+				+ch_events.load().mask, +ch_events.load().events);
+	}
+	// 诊断：RdDec(ch=8) 读取的 pc 分布（定位解释器 pc 语义），前 24 条写入文件
+	// （rp3_log 有丢消息问题，文件写入可靠；rewrite 全量重写避免 append 模式问题）
+	if (ch == 8)
+	{
+		static atomic_t<u64> s_t2_dec_n{};
+		const u64 dn = s_t2_dec_n.fetch_add(1);
+		if (dn < 24)
+		{
+			const char* dd = getenv("APS3E_DATA_DIR");
+			if (dd && ::access((std::string(dd) + "/t2_dump").c_str(), 0) == 0)
+			{
+				static std::string s_t2_dec_buf;
+				s_t2_dec_buf += fmt::format("n=%llu lv2=%07x pc=%05x\n", dn, lv2_id, pc);
+				fs::file f(std::string(dd) + "/t2rddec.txt", fs::rewrite);
+				f.write(s_t2_dec_buf);
+			}
+		}
+	}
+	// 诊断：死亡窗口内共同逻辑点（0x11aa8 处 RdDec(ch=8) 读）双解码器 GPR 转储
+	// ——两解码器都经由此函数，marker 文件门控，每线程一次性。
+	// 0x11aac 兼容解释器 pc 预推进 4 的约定差异
+	if (ch == 8 && (pc == 0x11aa8 || pc == 0x11aac))
+	{
+		const char* dd = getenv("APS3E_DATA_DIR");
+		if (dd && ::access((std::string(dd) + "/t2_dump").c_str(), 0) == 0)
+		{
+			static thread_local bool s_t2_dec_dumped{};
+			if (!s_t2_dec_dumped)
+			{
+				s_t2_dec_dumped = true;
+				fs::file f(std::string(dd) + fmt::format("/t2pt_dec11aa8_%07x.bin", lv2_id), fs::rewrite);
+				f.write(static_cast<const void*>(gpr.data()), sizeof(gpr));
+				f.write(ls, SPU_LS_SIZE);
+				f.write(static_cast<const void*>(&pc), sizeof(pc));
+				spu_log.error("T2EV DECDUMP lv2=%07x pc=%05x", lv2_id, pc);
+			}
+		}
+	}
 
+	if (ch < 128) spu_log.trace("get_ch_value(ch=%s)", spu_ch_name[ch]);
+#endif
 	auto read_channel = [&](spu_channel& channel) -> s64
 	{
 		if (channel.get_count() == 0)
@@ -6375,6 +6723,15 @@ bool spu_thread::set_ch_value(u32 ch, u32 value)
 
 	case SPU_WrDec:
 	{
+#if 0
+		// 诊断：WrDec 预算写入记录（前 40 条）
+		{
+			static atomic_t<u64> s_t2_wd{};
+			const u64 wd = s_t2_wd.fetch_add(1);
+			if (wd < 40)
+				spu_log.error("T2EV WRDEC-C lv2=%07x pc=%05x val=%08x", lv2_id, pc, value);
+		}
+#endif
 		get_events(SPU_EVENT_TM); // Don't discard possibly occured old event
 		ch_dec_start_timestamp = get_timebased_time();
 		ch_dec_value = value;
@@ -6825,7 +7182,11 @@ bool spu_thread::stop_and_signal(u32 code)
 		{
 			fmt::throw_exception("sys_spu_thread_group_exit(): Out_MBox is empty");
 		}
-
+#if 0
+		// 诊断：干净退出协议捕获（解释器正常游戏的内核最终也会走到这里）
+		if (lv2_id == 0x200 || lv2_id == 0x100 || lv2_id == 0x1000100 || lv2_id == 0x2000100 || lv2_id == 0x3000100)
+			spu_log.error("[T2] CLEAN-GEXIT lv2=%07x pc=%05x status=%08x", lv2_id, pc, value);
+#endif
 		spu_log.trace("sys_spu_thread_group_exit(status=0x%x)", value);
 
 		spu_function_logger logger(*this, "sys_spu_thread_group_exit");
@@ -6940,7 +7301,11 @@ bool spu_thread::stop_and_signal(u32 code)
 		{
 			fmt::throw_exception("sys_spu_thread_exit(): Out_MBox is empty");
 		}
-
+#if 0
+		// 诊断：干净退出协议捕获
+		if (lv2_id == 0x200 || lv2_id == 0x100 || lv2_id == 0x1000100 || lv2_id == 0x2000100 || lv2_id == 0x3000100)
+			spu_log.error("[T2] CLEAN-TEXIT lv2=%07x pc=%05x status=%08x", lv2_id, pc, value);
+#endif
 		spu_function_logger logger(*this, "sys_spu_thread_exit");
 
 		spu_log.trace("sys_spu_thread_exit(status=0x%x)", value);
@@ -6950,6 +7315,25 @@ bool spu_thread::stop_and_signal(u32 code)
 		check_state();
 		return true;
 	}
+	}
+
+	// 非 syscall 区间的裸 STOP（如 SPURS 内核空闲退出的 0x3fd0）：按 HW 语义
+	// 停机——SPU 停止并记录状态码，PPU 侧可感知/重启，而不是杀进程。
+	// （NPHB00415 的 SPURS 内核在空闲超时后会跳到哨兵槽执行 STOP 0x3fd0，
+	// 解释器 timelines 最终同样会到达——致命异常只影响先到达的解码器）
+	if (get_type() == spu_type::threaded)
+	{
+		// 静默停车（实测最优）：不完成组退出，线程挂起（dbg_pause）。
+		// 三种方案实测对比（NPHB00415，PPU 静态/LLVM + SPU asmjit）：
+		// - 线程级优雅退出 / 转发 group_exit(status 0)：libspurs handler
+		//   assert "unexpected value 0x0"（handler.c:198，检查项需 PRX 反汇编
+		//   才能确定）→ 引擎级联 abort → 黑屏，视频管线都没启动
+		// - 静默停车（本方案）：游戏推进最远——过加载、到片头视频解码；
+		//   剩余卡点=主组随机一内核哨兵退出后其任务断供
+		spu_log.warning("stop_and_signal(unhandled code=0x%x): parking SPU thread (no group exit)", code);
+		state += cpu_flag::dbg_pause;
+		check_state();
+		return false;
 	}
 
 	fmt::throw_exception("Unknown STOP code: 0x%x (op=0x%x, Out_MBox=%s)", code, _ref<u32>(pc), ch_out_mbox);

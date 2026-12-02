@@ -115,7 +115,7 @@ private:
 
     // temporary:
     const asmjit::a64::Gp* addr;
-    std::array<const asmjit::a64::VecV*, 32> vec;
+    std::array<const asmjit::a64::VecV*, 64> vec; // b221: 32 exhausted (b213 dup raises per-instr demand)
 
     // workload for the end of function:
     std::vector<std::function<void()>> after;
@@ -179,7 +179,7 @@ private:
     void branch_fixed(u32 target, bool absolute = false);
     void branch_indirect(spu_opcode_t op, bool jt = false, bool ret = true);
    	void branch_set_link(u32 target);
-   	void fall(spu_opcode_t op);
+   	void fall(spu_opcode_t op, bool strict = false);
    #if defined(ARCH_ARM64)
    	void a64_halt_body(asmjit::Label label, spu_opcode_t op);
    #endif

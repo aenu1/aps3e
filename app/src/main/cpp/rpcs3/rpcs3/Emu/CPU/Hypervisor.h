@@ -18,7 +18,7 @@ namespace rpcs3
 #else
 	union alignas(16) hypervisor_context_t
 	{
-		u64 regs[16];
+		u64 regs[32];
 
 		struct
 		{
@@ -38,6 +38,11 @@ namespace rpcs3
 			u64 x28;
 			u64 x29;
 			u64 x30;
+
+			// AAPCS callee-saved NEON registers v8-v15 (128-bit each).
+			// The GHC-convention JIT code (SPU/PPU blocks, interpreter trampolines)
+			// may clobber these, so the gateway must preserve them for the host C++ caller.
+			u64 v8_v15[16];
 
 			// x0-x17 unused
 		} aarch64;

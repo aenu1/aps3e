@@ -6,6 +6,7 @@
 #include "Emu/Cell/timers.hpp"
 
 #include "SPUThread.h"
+
 #include "SPUInterpreter.h"
 #include "Crypto/sha1.h"
 
@@ -189,7 +190,7 @@ spu_function_t spu_recompiler::compile(spu_program&& _func)
 		&x86::xmm15,
 	};
 #elif defined(ARCH_ARM64)
-    const std::array<const a64::VecV*, 32> vec_vars
+    const std::array<const a64::VecV*, 64> vec_vars
     {
         &a64::v0,
         &a64::v1,
@@ -870,8 +871,14 @@ spu_function_t spu_recompiler::compile(spu_program&& _func)
 		// NEON code verification (SSE2 equivalent)
 		words_align = 16;
 
-		// Initialize pointers: qw0 = LS + starta, qw1 = code data
-		c->mov(*qw0, asmjit::Imm(starta & 0x3fffc));
+		// Initialize pointers: qw0 = LS + pc0-relative starta, qw1 = code data.
+		// Mirrors x86 get_pc_ptr(): this function may be entered at a pc different
+		// from m_base (identical code deduplicated across addresses — e.g. SPURS
+		// self-load keeps two copies briefly), so verification must check the LS at
+		// the ACTUAL runtime entry address, never the stale compile-time one.
+		c->mov(*qw0, asmjit::Imm(starta - m_base));
+		c->add(*qw0, *pc0, *qw0);
+		c->and_(*qw0, *qw0, asmjit::Imm(0x3fffc));
 		c->add(*qw0, *ls, *qw0);
 		c->adr(*qw1, label_code);
 
@@ -1015,6 +1022,68 @@ spu_function_t spu_recompiler::compile(spu_program&& _func)
 			continue;
 		}
 
+		// b212: SPURS task-body fallback. The task modules (big blocks, many
+		// WRCH channel ops + an event-count check) execute incorrectly under the
+		// ARM ASMJIT codegen — distributed wrong-branch symptoms (wild jumps to
+		// a different unloaded module address every run, PUT=0 vs LLVM's 778).
+		// No single instruction reproduces in isolation (lsblock), so the
+		// whole task body is routed through the interpreter for correctness;
+		// the kernel/dispatcher code stays JITted (it dominates execution time
+		// and works correctly).
+#if 0
+		if (false && func.data.size() > 24 && func.data.size() < 2000) // b238: fall DISABLED — taskdiff2 proved task-body codegen correct; the 215ms interpreted window loses the reservation to the PPU (first task PUTLLC lost → PPU waits forever). b126+ branch fixes hold natively.
+		{
+			u32 b212_wrch = 0, b212_rchcnt0 = 0;
+			for (u32 j = 0; j < func.data.size(); j++)
+			{
+				const u32 w = std::bit_cast<be_t<u32>>(func.data[j]);
+				if ((w >> 16) == 0x21a0) b212_wrch++;          // WRCH
+				if ((w >> 24) == 0x01 && ((w >> 7) & 0xff) == 0) b212_rchcnt0++; // RCHCNT ch0
+			}
+			static atomic_t<u64> s_b212_hits{};
+			if (b212_wrch >= 1 && b212_rchcnt0 >= 1)
+			{
+				// Update position
+				m_pos = pos;
+
+				// Bind instruction label if necessary
+				const auto found2 = instr_labels.find(pos);
+				if (found2 != instr_labels.end())
+				{
+					if (m_preds.count(pos))
+					{
+						c->align(AlignMode::kCode, 16);
+					}
+					c->bind(found2->second);
+				}
+
+				// b220: channel instructions and BRANCHES keep their native codegen
+				// inside a fallen block - channel functions return false on backpressure
+				// (full OutMbox) and branch functions return false to signal 'no pc+=4';
+				// the fall gate treats any false as fatal (killed SPU1 at 0x1118).
+				const u32 om = op >> 25;
+				if ((op >> 16) == 0x21a0 || (op >> 16) == 0x01a0 || (op >> 16) == 0x01e0 ||
+					om == 25 /* BR/BRSL/BRA/BRASL */ || om == 13 /* BI-family */ ||
+					(om >= 16 && om <= 19) /* BRZ/BRNZ/BRHZ/BRHNZ (0x21001e02 killed 3 SPUs) */)
+				{
+					(this->*s_spu_decoder.decode(op))({op});
+				}
+				else
+				{
+					fall(spu_opcode_t{op});
+				}
+
+				// b221: recycle vec slots — the outer loop's collection is skipped by
+				// this continue; without it every fallen instruction leaks one slot
+				// and the pool dies with "Out of Vec Vars" (~19s, SPU Worker).
+				for (u32 j = 0; j < vec_vars.size(); j++)
+				{
+					vec[j] = vec_vars[j];
+				}
+				continue;
+			}
+		}
+#endif
 		// Update position
 		m_pos = pos;
 
@@ -1117,11 +1186,23 @@ spu_function_t spu_recompiler::compile(spu_program&& _func)
 
 			if (found != instr_labels.end())
 			{
+#ifdef ARCH_ARM64
+				// A64: embed explicit 8-byte absolute entries; the reader scales the
+				// instruction offset by 8 (see branch_indirect). The default embedLabel
+				// width paired with a x2 index scaled the read 4x off — indirect jumps
+				// branched to garbage addresses and wedged the SPU (dispatch bisl bug).
+				c->embedLabel(found->second, 8);
+#else
 				c->embedLabel(found->second);
+#endif
 			}
 			else
 			{
+#ifdef ARCH_ARM64
+				c->embedLabel(label_stop, 8);
+#else
 				c->embedLabel(label_stop);
+#endif
 			}
 		}
 	}
@@ -1408,7 +1489,7 @@ void spu_recompiler::branch_fixed(u32 target, bool absolute)
 		}
 	}
 
-	const auto ppptr = !g_cfg.core.spu_verification ? nullptr : m_spurt->make_branch_patchpoint();
+	const auto ppptr = !g_cfg.core.spu_verification ? nullptr : m_spurt->make_branch_patchpoint(static_cast<u16>(m_pos >> 2));
 
 	if (absolute)
 	{
@@ -1652,7 +1733,7 @@ void spu_recompiler::branch_indirect(spu_opcode_t op, bool jt, bool ret)
 		c->cmp(qw1->w(), asmjit::Imm(end - start));
 		c->b_hs(fail);
 		c->adr(*qw0, instr_table);
-		c->lsl(*qw1, *qw1, asmjit::Imm(1)); c->add(*qw0, *qw0, *qw1);
+		c->lsl(*qw1, *qw1, asmjit::Imm(3)); c->add(*qw0, *qw0, *qw1); // x8: 8-byte table entries (matches embedLabel(.., 8))
 		c->ldr(*qw0, asmjit::arm::Mem(*qw0));
 		c->br(*qw0);
 		c->bind(fail);
@@ -1778,9 +1859,22 @@ void spu_recompiler::branch_set_link(u32 target)
 // given opcode, or null if unset (then g_fxo is used instead).
 spu_intrp_func_t (*spu_fallback_decode)(u32 opcode) = nullptr;
 
-void spu_recompiler::fall(spu_opcode_t op)
+void spu_recompiler::fall(spu_opcode_t op, bool strict)
 {
+	// 解释器函数返回 false 的正常语义是"未完成，回主循环"（RDCH 读空通道阻塞重试、
+	// STOP 系统调用如 sys_spu_thread_receive_event 等待、或完成后需 check_state）。
+	// 旧 gate 一律当错误置 dbg_pause 把线程永久冻结——SPURS 内核在
+	// rdch SPU_RdEventStat / 阻塞 STOP 处即冻死（NPHB00415 进游戏后卡住的根因）。
+	// 现在：非严格模式只逃逸回主循环（主循环按 state 等待后在原 pc 重试）；
+	// 仅真正的非法指令（UNK）保留暂停+致命日志。
 	auto gate = [](spu_thread* _spu, u32 opcode, spu_intrp_func_t _func)
+	{
+		if (!_func(*_spu, {opcode}))
+		{
+			spu_runtime::g_escape(_spu);
+		}
+	};
+	auto gate_strict = [](spu_thread* _spu, u32 opcode, spu_intrp_func_t _func)
 	{
 		if (!_func(*_spu, {opcode}))
 		{
@@ -1801,7 +1895,7 @@ void spu_recompiler::fall(spu_opcode_t op)
 	c->mov(arg1->r32(), op.opcode);
 	c->mov(*qw0, intrp_fn);
 	c->mov(*arg0, *cpu);
-	c->call(+gate);
+	c->call(strict ? +gate_strict : +gate);
 #elif defined(ARCH_ARM64)
 	c->mov(*addr, asmjit::Imm(m_pos - m_base));
 	c->add(*addr, *pc0, *addr);
@@ -1810,7 +1904,7 @@ void spu_recompiler::fall(spu_opcode_t op)
     c->mov(*arg0, *cpu);
 	c->mov(arg1->w(), asmjit::Imm(op.opcode));
 	c->mov(*arg2, asmjit::Imm(reinterpret_cast<u64>(intrp_fn)));
-	c->mov(*qw0, asmjit::Imm(reinterpret_cast<u64>(+gate)));
+	c->mov(*qw0, asmjit::Imm(reinterpret_cast<u64>(strict ? +gate_strict : +gate)));
 	c->blr(*qw0);
 #endif
 }

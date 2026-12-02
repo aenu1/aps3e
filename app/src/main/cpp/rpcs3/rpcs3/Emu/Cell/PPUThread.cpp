@@ -327,6 +327,13 @@ const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway",
 	c.stp(a64::x28, a64::x29, arm::Mem(a64::x14, 96));
 	c.str(a64::x30, arm::Mem(a64::x14, 112));
 
+	// Save AAPCS callee-saved NEON registers (v8-v15): the GHC-convention code
+	// below (LLVM-compiled PPU functions) may clobber them freely.
+	c.stp(a64::v8,  a64::v9,  arm::Mem(a64::x14, 128));
+	c.stp(a64::v10, a64::v11, arm::Mem(a64::x14, 144));
+	c.stp(a64::v12, a64::v13, arm::Mem(a64::x14, 160));
+	c.stp(a64::v14, a64::v15, arm::Mem(a64::x14, 176));
+
 	// Load REG_Base - use absolute jump target to bypass rel jmp range limits
 	c.mov(a64::x19, Imm(reinterpret_cast<u64>(&vm::g_exec_addr)));
 	c.ldr(a64::x19, arm::Mem(a64::x19));
@@ -401,6 +408,12 @@ const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway",
 	c.ldp(a64::x26, a64::x27, arm::Mem(a64::x14, 80));
 	c.ldp(a64::x28, a64::x29, arm::Mem(a64::x14, 96));
 	c.ldr(a64::x30, arm::Mem(a64::x14, 112));
+
+	// Restore AAPCS callee-saved NEON registers (v8-v15)
+	c.ldp(a64::v8,  a64::v9,  arm::Mem(a64::x14, 128));
+	c.ldp(a64::v10, a64::v11, arm::Mem(a64::x14, 144));
+	c.ldp(a64::v12, a64::v13, arm::Mem(a64::x14, 160));
+	c.ldp(a64::v14, a64::v15, arm::Mem(a64::x14, 176));
 
 	// Return
 	c.mov(a64::sp, a64::x15);

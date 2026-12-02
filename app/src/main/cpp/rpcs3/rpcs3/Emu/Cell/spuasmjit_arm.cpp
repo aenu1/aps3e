@@ -2,7 +2,7 @@
 
 void spu_recompiler::UNK(spu_opcode_t op)
 {
-    fall(op);
+    fall(op, true); // 非法指令：严格模式（暂停+致命日志）
 
     // Unknown/illegal instruction must not fall through to the next instruction,
     // return to the main loop instead (matches the x86 recompiler behavior).
@@ -255,7 +255,7 @@ void spu_recompiler::RDCH(spu_opcode_t op)
 
 static u32 spu_rchcnt(spu_thread* _spu, u32 ch)
 {
-    return _spu->get_ch_count(ch);
+	return _spu->get_ch_count(ch);
 }
 
 void spu_recompiler::RCHCNT(spu_opcode_t op)
@@ -268,7 +268,8 @@ void spu_recompiler::RCHCNT(spu_opcode_t op)
         c->eor(vt.b16(), vt.b16(), vt.b16());
         c->ldr(*qw0, arm::Mem(*cpu, static_cast<int32_t>(ch_off)));
         c->lsr(qw0->x(), qw0->x(), Imm(spu_channel::off_count));
-        c->and_(qw0->w(), qw0->w(), Imm(1));
+        // b198: no AND-1 — RCHCNT must report the full count (e.g. out mbox can
+        // hold 2); the previous truncation made count==2 channels read as 1.
         if (inv)
             c->eor(qw0->w(), qw0->w(), Imm(1));
         c->ins(vt.s(3), qw0->w());
@@ -640,7 +641,7 @@ void spu_recompiler::AND(spu_opcode_t op)
 
 void spu_recompiler::CG(spu_opcode_t op)
 {
-    // rt = carry(ra + rb) 闁?{0, 1}
+    // rt = carry(ra + rb) 闂?{0, 1}
     // carry = ((ra ^ 0x80000000) > ((ra + rb) ^ 0x80000000)) signed
     const VLink& va = VGet(op.ra, VType::Int);
     const VLink& vb = VGet(op.rb, VType::Int);
@@ -698,18 +699,22 @@ static void spu_wrch(spu_thread* _spu, u32 ch, u32 value)
     }
 }
 
+// Mirrors the x86-64 helper exactly: process_mfc_cmd executes plain DMA and
+// (with default settings) list DMA synchronously, so no extra escapes here.
+// Note the WRCH codegen stores pc=m_pos before calling, matching x86; escapes
+// that must not re-execute the wrch advance pc themselves.
 static void spu_wrch_mfc(spu_thread* _spu)
 {
-    if (!_spu->process_mfc_cmd() || _spu->state & cpu_flag::again)
-    {
-        spu_runtime::g_escape(_spu);
-    }
+	if (!_spu->process_mfc_cmd() || _spu->state & cpu_flag::again)
+	{
+		spu_runtime::g_escape(_spu);
+	}
 
-    if (_spu->test_stopped())
-    {
-        _spu->pc += 4;
-        spu_runtime::g_escape(_spu);
-    }
+	if (_spu->test_stopped())
+	{
+		_spu->pc += 4;
+		spu_runtime::g_escape(_spu);
+	}
 }
 void spu_recompiler::WRCH(spu_opcode_t op)
 {
@@ -884,12 +889,13 @@ void spu_recompiler::WRCH(spu_opcode_t op)
         }
         case SPU_WrDec:
         {
-            auto sub = [](spu_thread* _spu)
+            auto sub = [](spu_thread* _spu, u32 val)
             {
                 _spu->get_events(SPU_EVENT_TM);
                 _spu->ch_dec_start_timestamp = get_timebased_time();
             };
 
+            c->ldr(asmjit::a64::w1, SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
             c->mov(*arg0, *cpu);
             c->mov(*qw1, Imm(reinterpret_cast<u64>(+sub)));
             c->blr(*qw1);
@@ -930,68 +936,123 @@ void spu_recompiler::WRCH(spu_opcode_t op)
     c->blr(*qw1);
 }
 
+// b12: conditional indirect branch helper. Taken -> write target pc and escape
+// through the gateway; not taken -> plain return and the block continues.
+static void spu_cond_bi(spu_thread* _spu, u32 ra, u32 value, bool is_half, bool invert)
+{
+    // 诊断：BI 族条件分支辅助（自旋环另一常见出口），与 spu_cond_br 相同的
+    // 按需自转储（标记 <APS3E_DATA_DIR>/t2_dump，每线程一次性）。
+#if 0
+    {
+        static atomic_t<u64> s_t2_dflag{};
+        static u64 s_t2_dchk{};
+        const u64 nd = get_system_time();
+        if (nd - s_t2_dchk > 500'000)
+        {
+            s_t2_dchk = nd;
+            const char* dd = getenv("APS3E_DATA_DIR");
+            s_t2_dflag.store(dd && ::access((std::string(dd) + "/t2_dump").c_str(), 0) == 0);
+        }
+        if (s_t2_dflag.load() && _spu->lv2_id)
+        {
+            static thread_local bool s_t2_done{};
+            if (!s_t2_done)
+            {
+                s_t2_done = true;
+                const char* dd = getenv("APS3E_DATA_DIR");
+                if (dd)
+                {
+                    fs::file f(std::string(dd) + fmt::format("/t2dump_%07x.bin", _spu->lv2_id), fs::rewrite);
+                    f.write(static_cast<const void*>(_spu->gpr.data()), sizeof(_spu->gpr));
+                    f.write(_spu->ls, SPU_LS_SIZE);
+                    f.write(static_cast<const void*>(&_spu->pc), sizeof(_spu->pc));
+                    spu_log.error("T2EV DUMPED lv2=%07x pc=%05x (BI)", _spu->lv2_id, _spu->pc);
+                }
+            }
+        }
+    }
+#endif
+    const bool zero = is_half ? (value & 0xffff) == 0 : value == 0;
+
+    if (zero == invert)
+    {
+        return;
+    }
+    _spu->pc = spu_branch_target(_spu->gpr[ra]._u32[3]);
+    spu_runtime::g_escape(_spu);
+}
+
 void spu_recompiler::BIZ(spu_opcode_t op)
 {
-    asmjit::Label branch_label = c->newLabel();
-    c->ldr(qw0->w(), SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
-    c->cmp(qw0->w(), asmjit::Imm(0));
-    c->b_eq(branch_label);
-    after.emplace_back([=, this, jt = m_targets[m_pos].size() > 1]
-                       {
-                           c->align(asmjit::AlignMode::kCode, 16);
-                           c->bind(branch_label);
-                           c->ldr(addr->w(), SPU_OFF_32(gpr, op.ra, &v128::_u32, 3));
-                           c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
-                           branch_indirect(op, jt);
-                       });
+    // b12: the hand-written conditional-branch codegen corrupted the following
+    // instructions' address computations in the same block (lsblock 0x28e4 case:
+    // lqa after biz read LS[0x1c0] instead of 0x210 -> wild branch -> game wedge).
+    // Use a runtime helper instead (same pattern as spu_wrch).
+    c->mov(*addr, asmjit::Imm((m_pos + 4) - m_base));
+    c->add(*addr, *pc0, *addr);
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
+    c->str(addr->w(), SPU_OFF_32(pc));
+    c->ldr(arg1->w(), SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
+    c->mov(arg2->w(), asmjit::Imm(0)); // value
+    c->mov(asmjit::a64::w3, asmjit::Imm(0)); // is_half = false
+    c->mov(asmjit::a64::w4, asmjit::Imm(0)); // invert = false (BIZ)
+    c->mov(*arg0, *cpu);
+    c->mov(arg1->w(), asmjit::Imm(+op.ra)); // w1 = ra
+    c->ldr(arg2->w(), SPU_OFF_32(gpr, op.rt, &v128::_u32, 3)); // w2 = value
+    c->mov(*qw1, asmjit::Imm(reinterpret_cast<u64>(&spu_cond_bi)));
+    c->blr(*qw1);
 }
 
 void spu_recompiler::BINZ(spu_opcode_t op)
 {
-    asmjit::Label branch_label = c->newLabel();
-    c->ldr(qw0->w(), SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
-    c->cmp(qw0->w(), asmjit::Imm(0));
-    c->b_ne(branch_label);
-    after.emplace_back([=, this, jt = m_targets[m_pos].size() > 1]
-                       {
-                           c->align(asmjit::AlignMode::kCode, 16);
-                           c->bind(branch_label);
-                           c->ldr(addr->w(), SPU_OFF_32(gpr, op.ra, &v128::_u32, 3));
-                           c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
-                           branch_indirect(op, jt);
-                       });
+    // b12: see BIZ
+    c->mov(*addr, asmjit::Imm((m_pos + 4) - m_base));
+    c->add(*addr, *pc0, *addr);
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
+    c->str(addr->w(), SPU_OFF_32(pc));
+    c->ldr(arg1->w(), SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
+    c->mov(arg2->w(), asmjit::Imm(0));
+    c->mov(asmjit::a64::w3, asmjit::Imm(0)); // is_half
+    c->mov(asmjit::a64::w4, asmjit::Imm(1)); // invert = true (BINZ)
+    c->mov(*arg0, *cpu);
+    c->mov(arg1->w(), asmjit::Imm(+op.ra));
+    c->ldr(arg2->w(), SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
+    c->mov(*qw1, asmjit::Imm(reinterpret_cast<u64>(&spu_cond_bi)));
+    c->blr(*qw1);
 }
 
 void spu_recompiler::BIHZ(spu_opcode_t op)
 {
-    asmjit::Label branch_label = c->newLabel();
-    c->ldrh(qw0->w(), SPU_OFF_16(gpr, op.rt, &v128::_u16, 6));
-    c->cmp(qw0->w(), asmjit::Imm(0));
-    c->b_eq(branch_label);
-    after.emplace_back([=, this, jt = m_targets[m_pos].size() > 1]
-                       {
-                           c->align(asmjit::AlignMode::kCode, 16);
-                           c->bind(branch_label);
-                           c->ldr(addr->w(), SPU_OFF_32(gpr, op.ra, &v128::_u32, 3));
-                           c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
-                           branch_indirect(op, jt);
-                       });
+    // b12: see BIZ (halfword variant)
+    c->mov(*addr, asmjit::Imm((m_pos + 4) - m_base));
+    c->add(*addr, *pc0, *addr);
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
+    c->str(addr->w(), SPU_OFF_32(pc));
+    c->ldrh(arg1->w(), SPU_OFF_16(gpr, op.rt, &v128::_u16, 6));
+    c->mov(asmjit::a64::w3, asmjit::Imm(1)); // is_half = true (BIHZ)
+    c->mov(asmjit::a64::w4, asmjit::Imm(0)); // invert
+    c->mov(*arg0, *cpu);
+    c->mov(arg1->w(), asmjit::Imm(+op.ra));
+    c->ldrh(arg2->w(), SPU_OFF_16(gpr, op.rt, &v128::_u16, 6));
+    c->mov(*qw1, asmjit::Imm(reinterpret_cast<u64>(&spu_cond_bi)));
+    c->blr(*qw1);
 }
 
 void spu_recompiler::BIHNZ(spu_opcode_t op)
 {
-    asmjit::Label branch_label = c->newLabel();
-    c->ldrh(qw0->w(), SPU_OFF_16(gpr, op.rt, &v128::_u16, 6));
-    c->cmp(qw0->w(), asmjit::Imm(0));
-    c->b_ne(branch_label);
-    after.emplace_back([=, this, jt = m_targets[m_pos].size() > 1]
-                       {
-                           c->align(asmjit::AlignMode::kCode, 16);
-                           c->bind(branch_label);
-                           c->ldr(addr->w(), SPU_OFF_32(gpr, op.ra, &v128::_u32, 3));
-                           c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
-                           branch_indirect(op, jt);
-                       });
+    // b12: see BIZ (halfword variant, inverted)
+    c->mov(*addr, asmjit::Imm((m_pos + 4) - m_base));
+    c->add(*addr, *pc0, *addr);
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
+    c->str(addr->w(), SPU_OFF_32(pc));
+    c->ldrh(arg1->w(), SPU_OFF_16(gpr, op.rt, &v128::_u16, 6));
+    c->mov(asmjit::a64::w3, asmjit::Imm(1)); // is_half
+    c->mov(asmjit::a64::w4, asmjit::Imm(1)); // invert = true (BIHNZ)
+    c->mov(*arg0, *cpu);
+    c->mov(arg1->w(), asmjit::Imm(+op.ra));
+    c->ldrh(arg2->w(), SPU_OFF_16(gpr, op.rt, &v128::_u16, 6));
+    c->mov(*qw1, asmjit::Imm(reinterpret_cast<u64>(&spu_cond_bi)));
+    c->blr(*qw1);
 }
 
 void spu_recompiler::STOPD(spu_opcode_t op)
@@ -1004,7 +1065,8 @@ void spu_recompiler::STQX(spu_opcode_t op)
     c->ldr(addr->w(), SPU_OFF_32(gpr, op.ra, &v128::_u32, 3));
     c->ldr(arg1->w(), SPU_OFF_32(gpr, op.rb, &v128::_u32, 3));
     c->add(*addr, *addr, arg1->x());
-    c->and_(*addr, *addr, asmjit::Imm(0x3fff0));
+    c->bic(*addr, *addr, asmjit::Imm(0xf)); // b218: 0x3fff0 = 0x3fffc & ~0xf — both encodable
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
     c->add(*addr, *ls, *addr);
     const VLink& vt = VGet(op.rt, VType::Int);
     const VLink& vs = VAlloc();
@@ -1269,7 +1331,8 @@ void spu_recompiler::LQX(spu_opcode_t op)
     c->ldr(addr->w(), SPU_OFF_32(gpr, op.ra, &v128::_u32, 3));
     c->ldr(arg1->w(), SPU_OFF_32(gpr, op.rb, &v128::_u32, 3));
     c->add(*addr, *addr, arg1->x());
-    c->and_(*addr, *addr, asmjit::Imm(0x3fff0));
+    c->bic(*addr, *addr, asmjit::Imm(0xf)); // b218: 0x3fff0 = 0x3fffc & ~0xf — both encodable
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
     c->add(*addr, *ls, *addr);
     const VLink& vt = VAlloc();
     c->ldr(vt, asmjit::arm::Mem(*addr));
@@ -1880,6 +1943,7 @@ void spu_recompiler::CLGT(spu_opcode_t op)
 
 void spu_recompiler::ANDC(spu_opcode_t op)
 {
+    // rt = ra & ~rb — BIC is exactly Vn AND NOT Vm
     const VLink& va = VGet(op.ra, VType::Int);
     const VLink& vb = VGet(op.rb, VType::Int);
     c->bic(va.b16(), va.b16(), vb.b16());
@@ -1934,10 +1998,60 @@ void spu_recompiler::FS(spu_opcode_t op)
 
 void spu_recompiler::FM(spu_opcode_t op)
 {
+    // 与解释器 FM 逐位一致（SPU 硬件语义）：
+    //   denorm_in   = (exp(a)==0) | (exp(b)==0)          —— denormal 或 ±0 输入
+    //   primary     = a * b
+    //   denorm_out  = (exp(primary)==0)                   —— 下溢/零结果
+    //   flushed     = ~(denorm_in|denorm_out) & primary   —— 清 +0.0（连同符号）
+    //   nan_check   = (exp(primary)==0xff)                —— inf/NaN 结果
+    //   extended    = (sign(a)^sign(b)) | (primary & ~sign位)
+    //   final       = nan_check ? (denorm_in ? 0 : extended) : flushed
+    // 裸 fmul 保留 denormal 且负下溢得 -0.0 —— 音频 DSP 精确位比较因此分叉。
     const VLink& va = VGet(op.ra, VType::Float);
     const VLink& vb = VGet(op.rb, VType::Float);
-    c->fmul(va.s4(), va.s4(), vb.s4());
-    c->str(va, SPU_OFF_128(gpr, op.rt));
+    const asmjit::a64::VecV& vmask = VAlloc();   // 指数掩码 0x7f800000
+    const asmjit::a64::VecV& vsgn = VAlloc();    // 符号掩码 0x80000000
+    const asmjit::a64::VecV& vt1 = VAlloc();
+    const asmjit::a64::VecV& vt2 = VAlloc();
+    const asmjit::a64::VecV& vres = VAlloc();
+    const asmjit::a64::VecV& vext = VAlloc();
+    c->ldr(vmask, VConst(v128::from32p(0x7f800000)));
+    c->ldr(vsgn, VConst(v128::from32p(0x80000000)));
+
+    // vt1 = denorm_in
+    c->and_(vt1.b16(), va.b16(), vmask.b16());
+    c->cmeq(vt1.s4(), vt1.s4(), 0.0);
+    c->and_(vt2.b16(), vb.b16(), vmask.b16());
+    c->cmeq(vt2.s4(), vt2.s4(), 0.0);
+    c->orr(vt1.b16(), vt1.b16(), vt2.b16());
+
+    // vres = primary = a*b
+    c->fmul(vres.s4(), va.s4(), vb.s4());
+
+    // vt2 = nan_check（先取 —— 之后 vres 会被破坏）
+    c->and_(vt2.b16(), vres.b16(), vmask.b16());
+    c->cmeq(vt2.s4(), vt2.s4(), vmask.s4());
+
+    // vext = extended = (a.sign^b.sign) | (primary & ~sign)
+    c->and_(vext.b16(), va.b16(), vsgn.b16());
+    c->eor(vext.b16(), vext.b16(), vb.b16());
+    c->and_(vext.b16(), vext.b16(), vsgn.b16());        // vext = 符号(a^b)
+    // primary 的指数尾数部分并入：vext |= primary & ~sign
+    c->bic(vres.b16(), vres.b16(), vsgn.b16());         // vres = primary & ~sign
+    c->orr(vext.b16(), vext.b16(), vres.b16());
+
+    // flushed：vt1 |= denorm_out；vt1 全 1 位清零结果
+    c->and_(vres.b16(), vres.b16(), vmask.b16());       // 注意：vres 已是 primary&~sign，取其指数位
+    c->cmeq(vres.s4(), vres.s4(), 0.0);
+    c->orr(vt1.b16(), vt1.b16(), vres.b16());           // vt1 = flush 掩码
+
+    // vres = flushed = ~vt1 & primary（重新乘 —— 代价低，一个 fmul）
+    c->fmul(vres.s4(), va.s4(), vb.s4());
+    c->bic(vres.b16(), vres.b16(), vt1.b16());
+
+    // 组合：result = nan_check ? extended : flushed = bsl(vt2, vext, vres)
+    c->bsl(vt2.b16(), vext.b16(), vres.b16());
+    c->str(vt2, SPU_OFF_128(gpr, op.rt));
 }
 
 void spu_recompiler::CLGTH(spu_opcode_t op)
@@ -1950,6 +2064,7 @@ void spu_recompiler::CLGTH(spu_opcode_t op)
 
 void spu_recompiler::ORC(spu_opcode_t op)
 {
+    // rt = ra | ~rb — ORN is exactly Vn OR NOT Vm
     const VLink& va = VGet(op.ra, VType::Int);
     const VLink& vb = VGet(op.rb, VType::Int);
     c->orn(va.b16(), va.b16(), vb.b16());
@@ -1974,8 +2089,27 @@ void spu_recompiler::FCMGT(spu_opcode_t op)
         c->cmhi(vm.s4(), vm.s4(), vc_th.s4());
         c->and_(vb.b16(), vb.b16(), vm.b16());
     }
-    c->facgt(va.s4(), va.s4(), vb.s4());
-    c->str(va, SPU_OFF_128(gpr, op.rt));
+    // 解释器 nan_mask：a 为 extended（exp 全 1，含 NaN/inf）且 b 不是时强制结果
+    // 为真（裸 facgt 对 NaN 输入给 false）。用原始输入的指数位判定。
+    {
+        const asmjit::a64::VecV& vext_a = VAlloc();
+        const asmjit::a64::VecV& vext_b = VAlloc();
+        const asmjit::a64::VecV& vexpm = VAlloc();
+        const asmjit::a64::VecV& vorg_a = VAlloc();
+        const asmjit::a64::VecV& vorg_b = VAlloc();
+        c->ldr(vexpm, VConst(v128::from32p(0x7f800000)));
+        c->ldr(vorg_a, SPU_OFF_128(gpr, op.ra));
+        c->ldr(vorg_b, SPU_OFF_128(gpr, op.rb));
+        c->and_(vext_a.b16(), vorg_a.b16(), vexpm.b16());
+        c->cmeq(vext_a.s4(), vext_a.s4(), vexpm.s4());
+        c->and_(vext_b.b16(), vorg_b.b16(), vexpm.b16());
+        c->cmeq(vext_b.s4(), vext_b.s4(), vexpm.s4());
+        c->bic(vext_a.b16(), vext_a.b16(), vext_b.b16());
+        c->facgt(va.s4(), va.s4(), vb.s4());
+        c->orr(va.b16(), va.b16(), vext_a.b16());
+        c->str(va, SPU_OFF_128(gpr, op.rt));
+        return;
+    }
 }
 
 void spu_recompiler::DFCMGT(spu_opcode_t op)
@@ -2553,32 +2687,92 @@ void spu_recompiler::CSFLT(spu_opcode_t op)
 
 void spu_recompiler::CUFLT(spu_opcode_t op)
 {
-    // rt = ucvtf(ra) * exp2(i8 - 155)
-    // (ucvtf matches the interpreter's (float)(a & 0x7fffffff) + (a < 0 ? 2^31 : 0))
+    // 与解释器逐位一致：scvtf(a & 0x7fffffff) + (a<0 ? 2^31f : 0) 再乘 2^(i8-155)。
+    // 单步 ucvtf 与"正部分舍入再补 2^31f"的两步舍入可差 1 ULP。
     const VLink& va = VGet(op.ra, VType::Int);
-    const asmjit::a64::VecV vc = VAlloc();
-    c->ucvtf(va.s4(), va.s4());
+    const asmjit::a64::VecV& vfix = VAlloc();
+    const asmjit::a64::VecV& vpos = VAlloc();
+    const asmjit::a64::VecV& vc2f31 = VAlloc();
+    const asmjit::a64::VecV& vmask = VAlloc();
+    c->ldr(vmask, VConst(v128::from32p(0x7fffffff)));
+    c->ldr(vc2f31, VConst(v128::from32p(0x4f000000)));  // 2^31f 位样
+    c->sshr(vfix.s4(), va.s4(), 31);
+    c->and_(vfix.b16(), vfix.b16(), vc2f31.b16());      // a<0 → 2^31f，否则 0
+    c->and_(vpos.b16(), va.b16(), vmask.b16());         // 正部分
+    c->scvtf(vpos.s4(), vpos.s4());
+    c->fadd(vpos.s4(), vpos.s4(), vfix.s4());
     if (op.i8 != 155)
     {
-        c->ldr(vc, VConst(v128::fromf32p(std::exp2(static_cast<float>(static_cast<s16>(op.i8 - 155))))));
-        c->fmul(va.s4(), va.s4(), vc.s4());
+        const asmjit::a64::VecV& vscale = VAlloc();
+        c->ldr(vscale, VConst(v128::fromf32p(std::exp2(static_cast<float>(static_cast<s16>(op.i8 - 155))))));
+        c->fmul(vpos.s4(), vpos.s4(), vscale.s4());     // 2 的幂，精确
     }
-    c->str(va, SPU_OFF_128(gpr, op.rt));
+    c->str(vpos, SPU_OFF_128(gpr, op.rt));
+}
+
+// b45: conditional RELATIVE branch helper (same escape-or-return pattern as spu_cond_bi).
+// Replaces the hand-written BRZ/BRNZ/BRHZ/BRHNZ codegen whose after-section
+// branch_fixed could take the stack-popping ppptr path with restored host
+// registers (suspected garbage GHC chain on the guid loop's exit branch).
+static void spu_cond_br(spu_thread* _spu, u32 value, u32 target_pc, bool is_half, bool invert)
+{
+    // 诊断：自旋环必经的条件分支辅助函数——在此转储可捕获纯 JIT 自旋线程的
+    // 完整 GPR+LS 状态（标记 <APS3E_DATA_DIR>/t2_dump，每线程一次性）。
+#if 0
+    {
+        static atomic_t<u64> s_t2_dflag{};
+        static u64 s_t2_dchk{};
+        const u64 nd = get_system_time();
+        if (nd - s_t2_dchk > 500'000)
+        {
+            s_t2_dchk = nd;
+            const char* dd = getenv("APS3E_DATA_DIR");
+            s_t2_dflag.store(dd && ::access((std::string(dd) + "/t2_dump").c_str(), 0) == 0);
+        }
+        if (s_t2_dflag.load() && _spu->lv2_id)
+        {
+            static thread_local bool s_t2_done{};
+            if (!s_t2_done)
+            {
+                s_t2_done = true;
+                const char* dd = getenv("APS3E_DATA_DIR");
+                if (dd)
+                {
+                    fs::file f(std::string(dd) + fmt::format("/t2dump_%07x.bin", _spu->lv2_id), fs::rewrite);
+                    f.write(static_cast<const void*>(_spu->gpr.data()), sizeof(_spu->gpr));
+                    f.write(_spu->ls, SPU_LS_SIZE);
+                    f.write(static_cast<const void*>(&_spu->pc), sizeof(_spu->pc));
+                    spu_log.error("T2EV DUMPED lv2=%07x pc=%05x", _spu->lv2_id, _spu->pc);
+                }
+            }
+        }
+    }
+#endif
+    const bool zero = is_half ? (value & 0xffff) == 0 : value == 0;
+
+    if (zero == invert)
+    {
+        return;
+    }
+    _spu->pc = target_pc;
+    spu_runtime::g_escape(_spu);
 }
 
 void spu_recompiler::BRZ(spu_opcode_t op)
 {
-    const u32 target = spu_branch_target(m_pos, op.i16);
-    asmjit::Label branch_label = c->newLabel();
-    c->ldr(qw0->w(), SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
-    c->cmp(qw0->w(), asmjit::Imm(0));
-    c->b_eq(branch_label);
-    after.emplace_back([=, this]
-                       {
-                           c->align(asmjit::AlignMode::kCode, 16);
-                           c->bind(branch_label);
-                           branch_fixed(target);
-                       });
+    // b45: helper-based (see spu_cond_br)
+    c->mov(*addr, asmjit::Imm((m_pos + 4) - m_base));
+    c->add(*addr, *pc0, *addr);
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
+    c->str(addr->w(), SPU_OFF_32(pc));
+    c->ldr(arg1->w(), SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
+    c->mov(asmjit::a64::w3, asmjit::Imm(0)); // is_half
+    c->mov(asmjit::a64::w4, asmjit::Imm(0)); // invert (BRZ: branch if zero)
+    c->mov(*arg0, *cpu);
+    c->mov(arg2->w(), asmjit::Imm(spu_branch_target(m_pos, op.i16)));
+    c->ldr(asmjit::a64::w1, SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
+    c->mov(*qw1, asmjit::Imm(reinterpret_cast<u64>(&spu_cond_br)));
+    c->blr(*qw1);
 }
 
 void spu_recompiler::STQA(spu_opcode_t op)
@@ -2594,47 +2788,50 @@ void spu_recompiler::STQA(spu_opcode_t op)
 
 void spu_recompiler::BRNZ(spu_opcode_t op)
 {
-    const u32 target = spu_branch_target(m_pos, op.i16);
-    asmjit::Label branch_label = c->newLabel();
-    c->ldr(qw0->w(), SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
-    c->cmp(qw0->w(), asmjit::Imm(0));
-    c->b_ne(branch_label);
-    after.emplace_back([=, this]
-                       {
-                           c->align(asmjit::AlignMode::kCode, 16);
-                           c->bind(branch_label);
-                           branch_fixed(target);
-                       });
+    // b45: helper-based (see spu_cond_br)
+    c->mov(*addr, asmjit::Imm((m_pos + 4) - m_base));
+    c->add(*addr, *pc0, *addr);
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
+    c->str(addr->w(), SPU_OFF_32(pc));
+    c->mov(asmjit::a64::w3, asmjit::Imm(0)); // is_half
+    c->mov(asmjit::a64::w4, asmjit::Imm(1)); // invert (BRNZ: branch if NOT zero)
+    c->mov(*arg0, *cpu);
+    c->mov(arg2->w(), asmjit::Imm(spu_branch_target(m_pos, op.i16)));
+    c->ldr(asmjit::a64::w1, SPU_OFF_32(gpr, op.rt, &v128::_u32, 3));
+    c->mov(*qw1, asmjit::Imm(reinterpret_cast<u64>(&spu_cond_br)));
+    c->blr(*qw1);
 }
 
 void spu_recompiler::BRHZ(spu_opcode_t op)
 {
-    const u32 target = spu_branch_target(m_pos, op.i16);
-    asmjit::Label branch_label = c->newLabel();
-    c->ldrh(qw0->w(), SPU_OFF_16(gpr, op.rt, &v128::_u16, 6));
-    c->cmp(qw0->w(), asmjit::Imm(0));
-    c->b_eq(branch_label);
-    after.emplace_back([=, this]
-                       {
-                           c->align(asmjit::AlignMode::kCode, 16);
-                           c->bind(branch_label);
-                           branch_fixed(target);
-                       });
+    // b45: helper-based (see spu_cond_br)
+    c->mov(*addr, asmjit::Imm((m_pos + 4) - m_base));
+    c->add(*addr, *pc0, *addr);
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
+    c->str(addr->w(), SPU_OFF_32(pc));
+    c->mov(asmjit::a64::w3, asmjit::Imm(1)); // is_half (BRHZ)
+    c->mov(asmjit::a64::w4, asmjit::Imm(0)); // invert
+    c->mov(*arg0, *cpu);
+    c->mov(arg2->w(), asmjit::Imm(spu_branch_target(m_pos, op.i16)));
+    c->ldrh(asmjit::a64::w1, SPU_OFF_16(gpr, op.rt, &v128::_u16, 6));
+    c->mov(*qw1, asmjit::Imm(reinterpret_cast<u64>(&spu_cond_br)));
+    c->blr(*qw1);
 }
 
 void spu_recompiler::BRHNZ(spu_opcode_t op)
 {
-    const u32 target = spu_branch_target(m_pos, op.i16);
-    asmjit::Label branch_label = c->newLabel();
-    c->ldrh(qw0->w(), SPU_OFF_16(gpr, op.rt, &v128::_u16, 6));
-    c->cmp(qw0->w(), asmjit::Imm(0));
-    c->b_ne(branch_label);
-    after.emplace_back([=, this]
-                       {
-                           c->align(asmjit::AlignMode::kCode, 16);
-                           c->bind(branch_label);
-                           branch_fixed(target);
-                       });
+    // b45: helper-based (see spu_cond_br)
+    c->mov(*addr, asmjit::Imm((m_pos + 4) - m_base));
+    c->add(*addr, *pc0, *addr);
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
+    c->str(addr->w(), SPU_OFF_32(pc));
+    c->mov(asmjit::a64::w3, asmjit::Imm(1)); // is_half
+    c->mov(asmjit::a64::w4, asmjit::Imm(1)); // invert (BRHNZ: branch if NOT zero)
+    c->mov(*arg0, *cpu);
+    c->mov(arg2->w(), asmjit::Imm(spu_branch_target(m_pos, op.i16)));
+    c->ldrh(asmjit::a64::w1, SPU_OFF_16(gpr, op.rt, &v128::_u16, 6));
+    c->mov(*qw1, asmjit::Imm(reinterpret_cast<u64>(&spu_cond_br)));
+    c->blr(*qw1);
 }
 
 void spu_recompiler::STQR(spu_opcode_t op)
@@ -2642,7 +2839,8 @@ void spu_recompiler::STQR(spu_opcode_t op)
     // Target depends on runtime pc: relocate via pc0 like x64 get_pc
     c->mov(*addr, asmjit::Imm(spu_ls_target(m_pos, op.i16) - m_base));
     c->add(*addr, *pc0, *addr);
-    c->and_(*addr, *addr, asmjit::Imm(0x3fff0));
+    c->bic(*addr, *addr, asmjit::Imm(0xf)); // b218: 0x3fff0 = 0x3fffc & ~0xf — both encodable
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
     c->add(*addr, *ls, *addr);
     const VLink& vt = VGet(op.rt, VType::Int);
     const VLink& vs = VAlloc();
@@ -2706,8 +2904,22 @@ void spu_recompiler::FSMBI(spu_opcode_t op)
     for (u32 i = 0; i < 16; i++)
         data._u8[i] = op.i16 & (1u << i) ? 0xff : 0;
 
-    const asmjit::a64::VecV& vr = VAlloc();
-    c->ldr(vr, VConst(data));
+    // b8 fix: the VAlloc()+VConst()+ldr sequence is silently dropped by the a64
+    // assembler in blocks that already contain multiple VConst pools (observed:
+    // SPURS kernel head, FSMBI at #6 left rt untouched). Build the constant via
+    // a GPR (mov imm64 is always encodable) and insert it into the vector half
+    // by half 閳?no constant pool involved.
+    const VLink& vr = VAlloc();
+    const u32 lo32[2] = { static_cast<u32>(data._u64[0]), static_cast<u32>(data._u64[0] >> 32) };
+    const u32 hi32[2] = { static_cast<u32>(data._u64[1]), static_cast<u32>(data._u64[1] >> 32) };
+    c->mov(qw0->w(), asmjit::Imm(lo32[0]));
+    c->ins(vr.s(0), qw0->w());
+    c->mov(qw0->w(), asmjit::Imm(lo32[1]));
+    c->ins(vr.s(1), qw0->w());
+    c->mov(qw0->w(), asmjit::Imm(hi32[0]));
+    c->ins(vr.s(2), qw0->w());
+    c->mov(qw0->w(), asmjit::Imm(hi32[1]));
+    c->ins(vr.s(3), qw0->w());
     c->str(vr, SPU_OFF_128(gpr, op.rt));
 }
 
@@ -2738,7 +2950,8 @@ void spu_recompiler::LQR(spu_opcode_t op)
     // Target depends on runtime pc: relocate via pc0 like x64 get_pc
     c->mov(*addr, asmjit::Imm(spu_ls_target(m_pos, op.i16) - m_base));
     c->add(*addr, *pc0, *addr);
-    c->and_(*addr, *addr, asmjit::Imm(0x3fff0));
+    c->bic(*addr, *addr, asmjit::Imm(0xf)); // b218: 0x3fff0 = 0x3fffc & ~0xf — both encodable
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
     c->add(*addr, *ls, *addr);
     const VLink& vt = VAlloc();
     c->ldr(vt, asmjit::arm::Mem(*addr));
@@ -2888,7 +3101,8 @@ void spu_recompiler::STQD(spu_opcode_t op)
         c->add(*addr, *addr, asmjit::Imm(op.si10 << 4));
     else if (op.si10 < 0)
         c->sub(*addr, *addr, asmjit::Imm(-(op.si10 << 4)));
-    c->and_(*addr, *addr, asmjit::Imm(0x3fff0));
+    c->bic(*addr, *addr, asmjit::Imm(0xf)); // b218: 0x3fff0 = 0x3fffc & ~0xf — both encodable
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
     c->add(*addr, *ls, *addr);
     const VLink& vt = VGet(op.rt, VType::Int);
     const VLink& vs = VAlloc();
@@ -2908,7 +3122,8 @@ void spu_recompiler::LQD(spu_opcode_t op)
         c->add(*addr, *addr, asmjit::Imm(op.si10 << 4));
     else if (op.si10 < 0)
         c->sub(*addr, *addr, asmjit::Imm(-(op.si10 << 4)));
-    c->and_(*addr, *addr, asmjit::Imm(0x3fff0));
+    c->bic(*addr, *addr, asmjit::Imm(0xf)); // b218: 0x3fff0 = 0x3fffc & ~0xf — both encodable
+    c->and_(*addr, *addr, asmjit::Imm(0x3fffc));
     c->add(*addr, *ls, *addr);
     const VLink& vt = VAlloc();
     c->ldr(vt, asmjit::arm::Mem(*addr));

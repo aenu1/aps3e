@@ -4,6 +4,7 @@
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/system_progress.hpp"
+#include "Emu/Cell/timers.hpp"
 #include "Emu/system_utils.hpp"
 #include "Emu/cache_utils.hpp"
 #include "Emu/IdManager.h"
@@ -507,6 +508,13 @@ DECLARE(spu_runtime::g_gateway) = build_function_asm<spu_function_t>("spu_gatewa
 	c.stp(a64::x28, a64::x29, arm::Mem(a64::x14, 96));
 	c.str(a64::x30, arm::Mem(a64::x14, 112));
 
+	// Save AAPCS callee-saved NEON registers (v8-v15). The GHC-convention code
+	// we call into may clobber them, but host C++ callers expect them preserved.
+	c.stp(a64::v8,  a64::v9,  arm::Mem(a64::x14, 128));
+	c.stp(a64::v10, a64::v11, arm::Mem(a64::x14, 144));
+	c.stp(a64::v12, a64::v13, arm::Mem(a64::x14, 160));
+	c.stp(a64::v14, a64::v15, arm::Mem(a64::x14, 176));
+
 	// Move 4 args (despite spu_function_t def)
 	c.mov(a64::x19, args[0]);
 	c.mov(a64::x20, args[1]);
@@ -514,7 +522,9 @@ DECLARE(spu_runtime::g_gateway) = build_function_asm<spu_function_t>("spu_gatewa
 	c.mov(a64::x22, args[3]);
 
 	// Inject stack frame for scratchpad. Alternatively use per-function frames but that adds some overhead
-	c.sub(a64::sp, a64::sp, Imm(8192));
+	// b32: enlarged from 8KB to 64KB — MFC helpers (with their own local buffers)
+	// overflowed the 8KB scratch silently and corrupted adjacent stack memory.
+	c.sub(a64::sp, a64::sp, Imm(0x10000));
 
 	c.mov(a64::x0, Imm(reinterpret_cast<u64>(spu_runtime::tr_all)));
 	c.blr(a64::x0);
@@ -537,6 +547,12 @@ DECLARE(spu_runtime::g_gateway) = build_function_asm<spu_function_t>("spu_gatewa
 	c.ldp(a64::x26, a64::x27, arm::Mem(a64::x14, 80));
 	c.ldp(a64::x28, a64::x29, arm::Mem(a64::x14, 96));
 	c.ldr(a64::x30, arm::Mem(a64::x14, 112));
+
+	// Restore AAPCS callee-saved NEON registers (v8-v15)
+	c.ldp(a64::v8,  a64::v9,  arm::Mem(a64::x14, 128));
+	c.ldp(a64::v10, a64::v11, arm::Mem(a64::x14, 144));
+	c.ldp(a64::v12, a64::v13, arm::Mem(a64::x14, 160));
+	c.ldp(a64::v14, a64::v15, arm::Mem(a64::x14, 176));
 
 	// Return
 	c.mov(a64::sp, a64::x16);
@@ -610,14 +626,15 @@ DECLARE(spu_runtime::g_tail_escape) = build_function_asm<void(*)(spu_thread*, sp
 	c.str(args[0], arm::Mem(a64::sp));
 
 	// Allocate scratchpad. Not needed if using per-function frames, or if we just don't care about returning to C++ (jump to gw exit instead)
-	c.sub(a64::sp, a64::sp, Imm(8192));
+	// b32: enlarged to match the gateway (see g_gateway)
+	c.sub(a64::sp, a64::sp, Imm(0x10000));
 
 	// Make the far jump
 	c.mov(a64::x15, args[1]);
 	c.blr(a64::x15);
 
 	// Clear scratch allocation
-	c.add(a64::sp, a64::sp, Imm(8192));
+	c.add(a64::sp, a64::sp, Imm(0x10000));
 
 	// Restore context. Escape point expects the current thread pointer at x19
 	c.ldr(a64::x19, arm::Mem(a64::sp));
@@ -854,6 +871,23 @@ void spu_cache::initialize(bool build_existing_cache)
 
 	if (ppu_cache.empty())
 	{
+		return;
+	}
+
+	// Skip the SPU cache preload for the ASMJIT decoder. The cache accumulates
+	// block variants recorded across runs, including transient SMC module-churn
+	// variants at identical pcs (SPURS self-loading rewrites LS through several
+	// kernel versions). Under ASMJIT, serving those stale preloaded variants
+	// during the SPURS boot wedges the kernel in an unloaded task slot (the
+	// boot check exits on a prefix-matching stale block instead of re-analysing
+	// the freshly loaded code). LLVM tolerates the preload (its fused guid
+	// protocol path is insensitive to it), so it keeps its preload. Cache
+	// writes stay enabled for every decoder. /sdcard/t2_nocache forces the
+	// skip for any decoder (diagnostics).
+	//if (g_cfg.core.spu_decoder == spu_decoder_type::asmjit || ::access("/sdcard/t2_nocache", 0) == 0)
+    if (g_cfg.core.spu_decoder == spu_decoder_type::asmjit)
+    {
+		spu_log.success("SPU cache preload skipped (asmjit)");
 		return;
 	}
 
@@ -1425,13 +1459,22 @@ spu_item* spu_runtime::add_empty(spu_program&& data)
 
 	if (ret)
 	{
+#if 0
+		// Diagnostic: unique-block creation rate (leak meter; bounded in healthy runs)
+		static atomic_t<u64> s_newblk_n{};
+		const u64 nb = ++s_newblk_n;
+		if (nb % 64 == 0)
+		{
+			spu_log.error("NEWBLK n=%llu entry=%05x words=%u", nb, ret->data.entry_point, ret->data.data.size());
+		}
+#endif
 		return ret;
 	}
 
 	return prev;
 }
 
-spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
+spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst, bool force)
 {
 	// Prepare sorted list
 	static thread_local std::vector<std::pair<std::span<const u32>, spu_function_t>> m_flat_list;
@@ -1440,7 +1483,7 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 	auto stuff_it = ::at32(m_stuff, id_inst >> 12).begin();
 	auto stuff_end = ::at32(m_stuff, id_inst >> 12).end();
 	{
-		if (stuff_it->trampoline)
+		if (stuff_it->trampoline && !force)
 		{
 			return stuff_it->trampoline;
 		}
@@ -1974,6 +2017,27 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 		workload.clear();
 		result = reinterpret_cast<spu_function_t>(reinterpret_cast<u64>(wxptr));
 
+		// Diagnostic: dump generated ubertrampoline machine code + candidate list
+		// for offline decoding (first few builds only).
+#if 0
+		{
+			static atomic_t<u64> s_ub_dump{};
+			if (s_ub_dump.fetch_add(1) < 400)
+			{
+				std::string dump = fmt::format("UBBUILD page=%u fns=%u bytes=%u list=", id_inst >> 12, size0, raw - wxptr);
+				for (auto& e : m_flat_list)
+				{
+					fmt::append(dump, "[w=%08x,%08x,%08x->%llx]", e.first.size() > 0 ? +e.first[0] : 0, e.first.size() > 1 ? +e.first[1] : 0, e.first.size() > 2 ? +e.first[2] : 0, reinterpret_cast<u64>(e.second));
+				}
+				fmt::append(dump, " code=");
+				for (u32 i = 0; i < std::min<u32>(static_cast<u32>(raw - wxptr), 128); i++)
+				{
+					fmt::append(dump, "%02x", wxptr[i]);
+				}
+				spu_log.error("%s", dump);
+			}
+		}
+#endif
 		std::string fname;
 		fmt::append(fname, "__ub%u", m_flat_list.size());
 		jit_announce(wxptr, raw - wxptr, fname);
@@ -1981,9 +2045,23 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 
 	if (auto _old = stuff_it->trampoline.compare_and_swap(nullptr, result))
 	{
-		return _old;
+		if (!force)
+		{
+			return _old;
+		}
 	}
-
+#if 0
+	// Diagnostic: forced rebuild with a single compiled function cannot build a
+	// trampoline; record which function the page ends up with.
+	if (force && size0 == 1)
+	{
+		static atomic_t<u64> s_ubforce_n{};
+		if (s_ubforce_n.fetch_add(1) < 32)
+		{
+			spu_log.error("UBFORCE single page=%u w0=%08x fn=%llx", id_inst >> 12, m_flat_list.begin()->first.empty() ? 0 : +m_flat_list.begin()->first[0], reinterpret_cast<u64>(result));
+		}
+	}
+#endif
 	// Install ubertrampoline
 	auto& insert_to = ::at32(*spu_runtime::g_dispatcher, id_inst >> 12);
 
@@ -1991,8 +2069,11 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 
 	do
 	{
-		// Make sure we are replacing an older ubertrampoline but not newer one
-		if (_old != tr_dispatch)
+		// Make sure we are replacing an older ubertrampoline but not newer one.
+		// A forced rebuild (dispatcher self-heal) replaces unconditionally: the
+		// current entry has just proven unable to reach a compiled block of this
+		// page, and the fresh trampoline below covers every compiled block.
+		if (_old != tr_dispatch && !force)
 		{
 			bool ok = false;
 
@@ -2009,9 +2090,15 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 			{
 				return result;
 			}
+
+			// A bare single function cannot dispatch the other entries of this page;
+			// never let it clobber an ubertrampoline that is already installed.
+			if (size0 == 1)
+			{
+				return result;
+			}
 		}
-	}
-	while (!insert_to.compare_exchange(_old, result));
+	} while (!insert_to.compare_exchange(_old, result));
 
 	return result;
 }
@@ -2203,6 +2290,108 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 
 	spu.jit->init();
 
+	// Diagnostic: first-N-blocks boot path trace (per SPU thread, both decoders)
+	{
+		static thread_local u32 s_t2_boot_n = 0;
+		static thread_local u64 s_t2_boot_id = 0;
+		if (s_t2_boot_id != spu.lv2_id)
+		{
+			s_t2_boot_id = spu.lv2_id;
+			s_t2_boot_n = 0;
+		}
+		// 诊断：dispatch 时按需自转储（标记存在时每条 dispatch 转储一份，
+		// 每线程上限 60 份，文件名含序号）。用于回放定位：找到跳往坏目标的
+		// 块（即目标 dispatch 的前一条）并以其入口状态做 lsblock 差分。
+		{
+			static atomic_t<u64> s_t2_dflag{};
+			static u64 s_t2_dchk{};
+			const u64 nd = get_system_time();
+			if (nd - s_t2_dchk > 500'000)
+			{
+				s_t2_dchk = nd;
+				const char* dd = getenv("APS3E_DATA_DIR");
+				s_t2_dflag.store(dd && ::access((std::string(dd) + "/t2_dump").c_str(), 0) == 0);
+			}
+			// 环形缓冲：每线程最近 4 次 dispatch 入口（GPR+LS），pc>=0x3f000 的
+			// 死亡 dispatch 触发时全量落盘——反查 r0 被写入 0x3fbe0 的那个块
+			static thread_local struct
+			{
+				std::array<v128, 128> gpr{};
+				std::vector<u8> ls;
+				u32 pc{};
+				bool valid{};
+			} s_t2_ring[4];
+			static thread_local u32 s_t2_ring_pos{};
+			static thread_local u32 s_t2_ring_total{};
+			// 诊断：进入 workload 分发器区（退出轮询的决策点）时记录+一次性转储
+			if (s_t2_dflag.load() && spu.lv2_id == 0x200 && spu.pc >= 0x19000 && spu.pc < 0x1a000)
+			{
+				static u32 s_t2_disp_n{};
+				if (s_t2_disp_n++ < 8)
+				{
+					spu_log.error("T2EV DISPCHK lv2=%07x pc=%05x n=%u r102=%08x r1=%08x r18=%08x r104=%08x ls36fb0=%08x",
+						spu.lv2_id, spu.pc, s_t2_disp_n,
+						spu.gpr[102]._u32[3], spu.gpr[1]._u32[3], spu.gpr[18]._u32[3], spu.gpr[104]._u32[3],
+						spu._ref<u32>(0x36fb0));
+				}
+			}
+			if (s_t2_dflag.load() && spu.lv2_id && spu.pc >= 0x3f000)
+			{
+				const char* dd = getenv("APS3E_DATA_DIR");
+				if (dd)
+				{
+					for (u32 k = 0; k < 4; k++)
+					{
+						const u32 idx = (s_t2_ring_pos + k) % 4;
+						if (!s_t2_ring[idx].valid) continue;
+						fs::file f(std::string(dd) + fmt::format("/t2ring_%07x_%u.bin", spu.lv2_id, k), fs::rewrite);
+						f.write(static_cast<const void*>(s_t2_ring[idx].gpr.data()), sizeof(spu.gpr));
+						f.write(s_t2_ring[idx].ls.data(), SPU_LS_SIZE);
+						f.write(static_cast<const void*>(&s_t2_ring[idx].pc), sizeof(u32));
+					}
+					spu_log.error("T2EV RINGDUMP lv2=%07x death_pc=%05x total=%u", spu.lv2_id, spu.pc, s_t2_ring_total);
+				}
+			}
+			if (s_t2_dflag.load() && spu.lv2_id)
+			{
+				auto& ent = s_t2_ring[s_t2_ring_pos];
+				if (ent.ls.empty()) ent.ls.resize(SPU_LS_SIZE);
+				std::memcpy(ent.gpr.data(), spu.gpr.data(), sizeof(spu.gpr));
+				std::memcpy(ent.ls.data(), spu.ls, SPU_LS_SIZE);
+				ent.pc = spu.pc;
+				ent.valid = true;
+				s_t2_ring_pos = (s_t2_ring_pos + 1) % 4;
+				s_t2_ring_total++;
+			}
+			static thread_local u32 s_t2_dump_seq{};
+			if (s_t2_dflag.load() && spu.lv2_id && s_t2_dump_seq < 256)
+			{
+				const u32 seq_d = s_t2_dump_seq++;
+				const char* dd = getenv("APS3E_DATA_DIR");
+				if (dd)
+				{
+					fs::file f(std::string(dd) + fmt::format("/t2dump_e%07x_%02u.bin", spu.lv2_id, seq_d), fs::rewrite);
+					f.write(static_cast<const void*>(spu.gpr.data()), sizeof(spu.gpr));
+					f.write(spu.ls, SPU_LS_SIZE);
+					f.write(static_cast<const void*>(&spu.pc), sizeof(spu.pc));
+				}
+			}
+		}
+
+		if (s_t2_boot_n < 600)
+		{
+			spu_log.error("T2EV BOOT lv2=%07x seq=%u pc=%05x", spu.lv2_id, s_t2_boot_n, spu.pc);
+			// 诊断：只对首个死亡线程 0x200 记录全量 GPR（避免上限被其他线程耗尽）
+			if (spu.lv2_id == 0x200)
+			{
+				std::string g = fmt::format("T2EV BOOTGPR lv2=%07x seq=%u pc=%05x ", spu.lv2_id, s_t2_boot_n, spu.pc);
+				for (u32 i = 0; i < 128; i++) fmt::append(g, "%08x ", spu.gpr[i]._u32[3]);
+				spu_log.error("%s", g);
+			}
+			s_t2_boot_n++;
+		}
+	}
+
 	// Compile
 	if (spu._ref<u32>(spu.pc) == 0u)
 	{
@@ -2220,10 +2409,49 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 	const auto func = spu.jit->compile(std::move(program));
 #endif
 
+	// Diagnostic: SMC churn detector. Every dispatch() compile is either a fresh
+	// block or an SMC variant; sustained growth with repeated pcs means the SPU
+	// keeps rewriting its own LS (module self-loading) and the JIT never settles.
+	// ub=1 means an ubertrampoline is installed for this page yet we still ended
+	// up in dispatch(): its comparison failed to match the entry. find=1 then
+	// means the block exists in the runtime and matches current LS — trampoline
+	// codegen bug; find=0 means the LS content genuinely differs (SMC).
+	{
+		static atomic_t<u64> s_disp_n{};
+		const u64 n = ++s_disp_n;
+		if (n % 512 == 0)
+		{
+			const auto ent = ::at32(*spu_runtime::g_dispatcher, spu._ref<nse_t<u32>>(spu.pc) >> 12).load();
+			const bool ub = ent != reinterpret_cast<spu_function_t>(spu_runtime::tr_dispatch);
+			const bool ff = spu.jit->get_runtime().find(static_cast<u32*>(spu._ptr<void>(0)), spu.pc) != nullptr;
+			std::string enthex;
+			const u8* entb = reinterpret_cast<const u8*>(ent);
+			for (u32 i = 0; i < 24; i++) fmt::append(enthex, "%02x", entb[i]);
+			spu_log.error("DISPCMP n=%llu lv2=%07x pc=%05x words=%u ub=%d find=%d fn=%llx ent=%llx entcode=%s w=%08x,%08x,%08x,%08x,%08x",
+				n, spu.lv2_id, spu.pc, program.data.size(), ub ? 1 : 0, ff ? 1 : 0, reinterpret_cast<u64>(func), reinterpret_cast<u64>(ent), enthex,
+				program.data.size() > 0 ? +program.data[0] : 0,
+				program.data.size() > 1 ? +program.data[1] : 0,
+				program.data.size() > 2 ? +program.data[2] : 0,
+				program.data.size() > 3 ? +program.data[3] : 0,
+				program.data.size() > 4 ? +program.data[4] : 0);
+		}
+	}
+
 	if (!func)
 	{
 		spu_log.fatal("[0x%05x] Compilation failed.", spu.pc);
 		return;
+	}
+
+	// Self-heal the dispatcher bucket. If the current entry cannot reach this block
+	// (stale bare function left by an install race, or an ubertrampoline that predates
+	// this block and never got rebuilt because the compile was deduplicated), force an
+	// ubertrampoline rebuild over every compiled function of the page. Without this,
+	// entries at the affected pcs fall into dispatch() forever (and the analyse()
+	// allocation churn per dispatch leaks RSS until LMK kills the process).
+	if (func != ::at32(*spu_runtime::g_dispatcher, spu._ref<nse_t<u32>>(spu.pc) >> 12).load())
+	{
+		spu.jit->get_runtime().rebuild_ubertrampoline(spu._ref<nse_t<u32>>(spu.pc), true);
 	}
 
 	// Diagnostic
@@ -2250,6 +2478,42 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 
 void spu_recompiler_base::branch(spu_thread& spu, void*, u8* rip)
 {
+	// 诊断：BI 族跳转目标 >= 0x3f000（栈区=哨兵跳转死亡特征）时转储完整现场。
+	// patchpoint 数据可反解出 BI 指令自身的 LS 地址，定位是哪个 BI 站点
+	if (spu.pc >= 0x3f000 && spu.lv2_id)
+	{
+		const char* dd = getenv("APS3E_DATA_DIR");
+		if (dd && ::access((std::string(dd) + "/t2_dump").c_str(), 0) == 0)
+		{
+			static thread_local bool s_t2_bi_dumped{};
+			u32 ls_off = 0;
+#if defined(ARCH_X64)
+			ls_off = ((rip[6] << 8) | rip[7]) * 4;
+#elif defined(ARCH_ARM64)
+			ls_off = ((rip[16] << 8) | rip[17]) * 4;
+#endif
+			spu_log.error("T2EV BIDUMP lv2=%07x target=%05x from_ls_off=%05x", spu.lv2_id, spu.pc, ls_off);
+			if (!s_t2_bi_dumped)
+			{
+				s_t2_bi_dumped = true;
+				fs::file f(std::string(dd) + fmt::format("/t2bi_%07x.bin", spu.lv2_id), fs::rewrite);
+				f.write(static_cast<const void*>(spu.gpr.data()), sizeof(spu.gpr));
+				f.write(spu.ls, SPU_LS_SIZE);
+				f.write(static_cast<const void*>(&spu.pc), sizeof(spu.pc));
+			}
+		}
+	}
+
+	// 诊断：patchpoint 回落计数（怀疑自旋线程在 branch()↔JIT 间无限往返）
+	{
+		static atomic_t<u64> s_t2_br_n{};
+		const u64 bn = ++s_t2_br_n;
+		if (bn % 1000 == 0)
+		{
+			spu_log.error("T2EV PATCHBR n=%llu lv2=%07x pc=%05x", bn, spu.lv2_id, spu.pc);
+		}
+	}
+
 #if defined(ARCH_X64)
 	if (const u32 ls_off = ((rip[6] << 8) | rip[7]) * 4)
 #elif defined(ARCH_ARM64)
@@ -8787,7 +9051,10 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			allow_pattern = std::any_of(allowed_patterns.begin(), allowed_patterns.end(), FN(pattern_hash == x));
 		}
 
-		if (allow_pattern)
+		// Diagnostic kill-switch: disable the fusion so GETLLAR flows through the
+		// shared path and the guid probes observe it (A/B against asmjit).
+		static const bool s_t2_nofusion = []{ return ::access("/sdcard/t2_nofusion", 0) == 0; }();
+		if (allow_pattern && !s_t2_nofusion)
 		{
 			add_pattern(inst_attr::putllc16, pattern.put_pc - result.entry_point, value.data);
 		}
