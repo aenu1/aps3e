@@ -63,6 +63,13 @@ namespace vk
 		virtual VkResult present(VkSemaphore semaphore, u32 index) = 0;
 		virtual VkImageLayout get_optimal_present_layout() const = 0;
 
+		// 呈现时是否需要垂直翻转源图像。ANB(gralloc)缓冲的扫描出原点与RPCS3渲染
+		// 原点相反,直送queueBuffer会上下颠倒,需在blit时反转Y;常规WSI交换链为false
+		virtual bool present_flips_y() const
+		{
+			return false;
+		}
+
 		virtual bool supports_automatic_wm_reports() const
 		{
 			return false;

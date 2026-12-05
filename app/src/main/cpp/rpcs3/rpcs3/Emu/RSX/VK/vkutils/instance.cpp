@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "instance.h"
+#ifdef ANDROID
+#include "swapchain_native_buffer.h"
+#endif
 
 #include "Emu/system_config.h"
 
@@ -123,7 +126,12 @@ namespace vk
 			extensions_loaded = true;
 			supported_extensions support(supported_extensions::instance);
 
-			extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+			// mali(panvk)等Mesa驱动可能只有headless surface(无android WSI),此时连
+			// VK_KHR_surface都不播报,需按实际支持情况启用
+			if (support.is_supported(VK_KHR_SURFACE_EXTENSION_NAME))
+			{
+				extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+			}
 			if (support.is_supported(VK_EXT_DEBUG_REPORT_EXTENSION_NAME))
 			{
 				extensions.push_back(VK_EXT_DEBUG_REPORT_EXTENSION_NAME);
@@ -182,6 +190,12 @@ namespace vk
 			if (support.is_supported(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME))
 			{
 				extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+				found_surface_ext = true;
+			}
+			else if (vk::mesa_headless_surface_mode() && support.is_supported(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME))
+			{
+				// mali(panvk)无android WSI:退用headless surface,渲染管线可跑但帧不上屏
+				extensions.push_back(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME);
 				found_surface_ext = true;
 			}
 #endif
@@ -290,6 +304,18 @@ namespace vk
 
 	swapchain_base* instance::create_swapchain(display_handle_t window_handle, vk::physical_device& dev)
 	{
+#ifdef ANDROID
+		// panvk等Mesa驱动无VK_KHR_swapchain(android上WSI由系统loader实现):
+		// 用VK_ANDROID_native_buffer交换链直接对ANativeWindow呈现,无需surface
+		supported_extensions device_exts(supported_extensions::device, nullptr, dev);
+		if (!device_exts.is_supported(VK_KHR_SWAPCHAIN_EXTENSION_NAME) &&
+			device_exts.is_supported(nbapi::EXTENSION_NAME))
+		{
+			rsx_log.notice("Creating VK_ANDROID_native_buffer swapchain (no WSI)");
+			return new swapchain_native_buffer(dev, window_handle);
+		}
+#endif
+
 		WSI_config surface_config
 		{
 			.supports_automatic_wm_reports = true

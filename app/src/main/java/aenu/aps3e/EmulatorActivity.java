@@ -173,6 +173,8 @@ public class EmulatorActivity extends AppCompatActivity {
 
 			boolean enable_log = getSharedPreferences("debug", MODE_PRIVATE).getBoolean("enable_log", false);
 			Emulator.get.set_env("APS3E_ENABLE_LOG", Boolean.toString(enable_log));
+			// mali panvk自定义驱动初始化日志(非panvk驱动会忽略此环境变量)
+			Emulator.get.set_env("PANVK_DEBUG", "startup");
 
 			String savestate_path=getIntent().getStringExtra(EXTRA_SAVESTATE_PATH);
 			if (savestate_path!=null && !savestate_path.isEmpty())

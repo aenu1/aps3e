@@ -543,7 +543,25 @@ std::string physical_device::get_name() const
 		}
 
 		// Set up instance information
-		std::vector<const char*> requested_extensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+		// 注:panvk等Mesa驱动无VK_KHR_swapchain(android上WSI由系统loader实现),
+		// 此时改用VK_ANDROID_native_buffer呈现契约(见swapchain_native_buffer)
+		std::vector<const char*> requested_extensions;
+		{
+			supported_extensions device_extensions_probe(supported_extensions::device, nullptr, *pgpu);
+			if (device_extensions_probe.is_supported(VK_KHR_SWAPCHAIN_EXTENSION_NAME))
+			{
+				requested_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+			}
+			else if (device_extensions_probe.is_supported("VK_ANDROID_native_buffer"))
+			{
+				rsx_log.notice("Driver has no VK_KHR_swapchain, using VK_ANDROID_native_buffer present path");
+				requested_extensions.push_back("VK_ANDROID_native_buffer");
+			}
+			else
+			{
+				requested_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+			}
+		}
 
 		// Enable hardware features manually
 		// Currently we require:
@@ -908,6 +926,10 @@ std::string physical_device::get_name() const
 			dump_debug_info(requested_extensions, enabled_features);
 			vk::die_with_error(error);
 		}
+
+		// mali(panvk)等icd自定义驱动:设备级符号需通过vkGetDeviceProcAddr解析,
+		// 后面的vkGetDeviceQueue等调用早于VKGSRender中的init_device_pfn,这里先补全
+		vk::init_device_pfn(dev);
 
 		// Dump some diagnostics to the log
 		rsx_log.notice("%u extensions loaded:", ::size32(requested_extensions));

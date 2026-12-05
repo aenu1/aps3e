@@ -27,6 +27,24 @@
 #error ""
 #endif
 
+#elif defined(ICD_INSTANCE_VK_FUNCTION)
+// mali(panvk)等Mesa ICD直载:驱动只导出vk_icdGetInstanceProcAddr,
+// 实例创建后通过vkGetInstanceProcAddr补全尚未解析的实例级符号
+// (设备级符号此时可能仍为空,由ICD_DEVICE_VK_FUNCTION阶段补全)
+#if __ANDROID__
+#define VK_FUNC(func) if(!_##func) _##func=reinterpret_cast<PFN_##func>(_vkGetInstanceProcAddr(instance,#func))
+#else
+#error ""
+#endif
+
+#elif defined(ICD_DEVICE_VK_FUNCTION)
+// mali(panvk)等Mesa ICD直载:设备创建后通过vkGetDeviceProcAddr补全设备级符号
+#if __ANDROID__
+#define VK_FUNC(func) if(!_##func) _##func=reinterpret_cast<PFN_##func>(_vkGetDeviceProcAddr(device,#func))
+#else
+#error ""
+#endif
+
 #else
 #error ""
 #endif
@@ -107,6 +125,8 @@ VK_FUNC(vkGetEventStatus);
 VK_FUNC(vkSetEvent);
 VK_FUNC(vkResetEvent);
 VK_FUNC(vkCreateQueryPool);
+VK_FUNC(vkCreatePipelineCache);
+VK_FUNC(vkDestroyPipelineCache);
 VK_FUNC(vkDestroyQueryPool);
 VK_FUNC(vkGetQueryPoolResults);
 VK_FUNC(vkCreateBuffer);

@@ -29,6 +29,7 @@ std::optional<VkInstance> vk_create_instance(const char * name) {
         if (vkCreateInstance_(&inst_create_info, nullptr, &inst)!= VK_SUCCESS) {
             return std::nullopt;
         }
+        vkapi_bind_instance(inst);  // mali icd驱动:补全实例级符号
         return inst;
 }
 
@@ -108,9 +109,10 @@ std::optional<VkDevice> vk_create_device(VkPhysicalDevice pdev,uint32_t queueFam
             .pEnabledFeatures = nullptr
     };
     VkDevice dev;
-    if(vkCreateDevice_(pdev, &device_create_info, nullptr, &dev) != VK_SUCCESS){
+    if(vkCreateDevice_(pdev, &device_create_info, nullptr, &dev)!= VK_SUCCESS){
          return std::nullopt;
     }
+    vkapi_bind_device(dev);  // mali icd驱动:补全设备级符号
     return dev;
 }
 

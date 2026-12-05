@@ -606,6 +606,8 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
 		buffer_height = present_info.height;
 	}
 
+	// ANB/gralloc呈现:缓冲扫描出原点与RPCS3渲染原点相反,直送queueBuffer会上下颠倒。
+	// 将源图内容垂直翻转blit到中转图,后续校准/上屏路径统一改用翻转后的源(通用各路径)
 	if (info.emu_flip)
 	{
 		evaluate_cpu_usage_reduction_limits();
@@ -994,6 +996,45 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
 		}
 
 		direct_fbo->release();
+	}
+
+	// ANB/gralloc呈现:缓冲扫描出原点与RPCS3渲染原点相反,最终画面上下颠倒。
+	// present前对交换链图像自身垂直翻转(经中转图两次blit),通用所有渲染路径
+	// (image_to_flip可能为null的直渲路径也覆盖)
+	if (m_swapchain->present_flips_y())
+	{
+		const u32 sw = m_swapchain_dims.width, sh = m_swapchain_dims.height;
+		const VkFormat sf = m_swapchain->get_surface_format();
+		if (!m_present_flip_tmp || m_present_flip_tmp->width() != sw || m_present_flip_tmp->height() != sh || m_present_flip_tmp->format() != sf)
+		{
+			m_present_flip_tmp = std::make_unique<vk::viewable_image>(*m_device, m_device->get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+				VK_IMAGE_TYPE_2D, sf, sw, sh, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
+				VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, VMM_ALLOCATION_POOL_TEXTURE_CACHE, RSX_FORMAT_CLASS_COLOR);
+		}
+
+		const VkImageSubresourceRange color_range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		VkImageBlit fb{};
+		fb.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		fb.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		fb.dstOffsets[0] = { 0, 0, 0 };
+		fb.dstOffsets[1] = { s32(sw), s32(sh), 1 };
+
+		// 1) 交换链图 → 中转图,源Y反转实现垂直翻转
+		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color_range);
+		m_present_flip_tmp->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		fb.srcOffsets[0] = { 0, s32(sh), 0 };
+		fb.srcOffsets[1] = { s32(sw), 0, 1 };
+		_vkCmdBlitImage(*m_current_command_buffer, target_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			m_present_flip_tmp->value, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &fb, VK_FILTER_NEAREST);
+
+		// 2) 中转图 → 交换链图,正向拷回
+		vk::change_image_layout(*m_current_command_buffer, target_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, color_range);
+		m_present_flip_tmp->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		fb.srcOffsets[0] = { 0, 0, 0 };
+		fb.srcOffsets[1] = { s32(sw), s32(sh), 1 };
+		_vkCmdBlitImage(*m_current_command_buffer, m_present_flip_tmp->value, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			target_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &fb, VK_FILTER_NEAREST);
+		target_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 	}
 
 	if (target_layout != present_layout)

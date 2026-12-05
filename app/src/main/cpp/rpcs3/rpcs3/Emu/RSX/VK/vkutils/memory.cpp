@@ -172,6 +172,37 @@ namespace vk
 		allocatorInfo.instance = inst;
 		allocatorInfo.vulkanApiVersion = VK_API_VERSION_1_2;
 
+		// VMA默认用符号直连的vkGetInstanceProcAddr/vkGetDeviceProcAddr自行解析函数表,
+		// 那样会打到系统libvulkan上;自定义驱动(panvk等ICD直载)的实例/设备句柄对系统
+		// loader无效,必须显式传入RPCS3已解析的函数指针
+		static VmaVulkanFunctions vma_functions;
+		vma_functions = {};
+		vma_functions.vkGetInstanceProcAddr = _vkGetInstanceProcAddr;
+		vma_functions.vkGetDeviceProcAddr = _vkGetDeviceProcAddr;
+		vma_functions.vkGetPhysicalDeviceProperties = _vkGetPhysicalDeviceProperties;
+		vma_functions.vkGetPhysicalDeviceMemoryProperties = _vkGetPhysicalDeviceMemoryProperties;
+		vma_functions.vkAllocateMemory = _vkAllocateMemory;
+		vma_functions.vkFreeMemory = _vkFreeMemory;
+		vma_functions.vkMapMemory = _vkMapMemory;
+		vma_functions.vkUnmapMemory = _vkUnmapMemory;
+		vma_functions.vkFlushMappedMemoryRanges = _vkFlushMappedMemoryRanges;
+		vma_functions.vkInvalidateMappedMemoryRanges = _vkInvalidateMappedMemoryRanges;
+		vma_functions.vkBindBufferMemory = _vkBindBufferMemory;
+		vma_functions.vkBindImageMemory = _vkBindImageMemory;
+		vma_functions.vkGetBufferMemoryRequirements = _vkGetBufferMemoryRequirements;
+		vma_functions.vkGetImageMemoryRequirements = _vkGetImageMemoryRequirements;
+		vma_functions.vkCreateBuffer = _vkCreateBuffer;
+		vma_functions.vkDestroyBuffer = _vkDestroyBuffer;
+		vma_functions.vkCreateImage = _vkCreateImage;
+		vma_functions.vkDestroyImage = _vkDestroyImage;
+		vma_functions.vkCmdCopyBuffer = _vkCmdCopyBuffer;
+		vma_functions.vkGetBufferMemoryRequirements2KHR = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2KHR>(_vkGetDeviceProcAddr(dev, "vkGetBufferMemoryRequirements2"));
+		vma_functions.vkGetImageMemoryRequirements2KHR = reinterpret_cast<PFN_vkGetImageMemoryRequirements2KHR>(_vkGetDeviceProcAddr(dev, "vkGetImageMemoryRequirements2"));
+		vma_functions.vkBindBufferMemory2KHR = reinterpret_cast<PFN_vkBindBufferMemory2KHR>(_vkGetDeviceProcAddr(dev, "vkBindBufferMemory2"));
+		vma_functions.vkBindImageMemory2KHR = reinterpret_cast<PFN_vkBindImageMemory2KHR>(_vkGetDeviceProcAddr(dev, "vkBindImageMemory2"));
+		vma_functions.vkGetPhysicalDeviceMemoryProperties2KHR = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2KHR>(_vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceMemoryProperties2"));
+		allocatorInfo.pVulkanFunctions = &vma_functions;
+
 		std::vector<VkDeviceSize> heap_limits;
 		const auto vram_allocation_limit = g_cfg.video.vk.vram_allocation_limit * 0x100000ull;
 		if (vram_allocation_limit < dev.get_memory_mapping().device_local_total_bytes)

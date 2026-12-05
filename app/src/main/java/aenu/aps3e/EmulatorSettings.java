@@ -974,7 +974,7 @@ public class EmulatorSettings extends AppCompatActivity {
                     items[i]=files[i].getName();
                 else{
                     File[] sub_files=files[i].listFiles();
-                    if(sub_files.length==1)
+                    if(sub_files!=null&&sub_files.length==1&&sub_files[0].isFile())
                         items[i]=files[i].getName()+"/"+sub_files[0].getName();
                     else{
                         File json_f=new File(files[i], "meta.json");
@@ -986,8 +986,22 @@ public class EmulatorSettings extends AppCompatActivity {
                                 items[i]="";
                             }
                         }
-                        else
-                            items[i]="";
+                        else{
+                            // 多文件且无meta.json(如手动push的驱动目录):挑Vulkan驱动.so,
+                            // 避免空条目使new File(parent,"")回退成父目录被存进配置
+                            String pick=null;
+                            if(sub_files!=null){
+                                for(File sf:sub_files){
+                                    String n=sf.getName();
+                                    if(sf.isFile()&&n.endsWith(".so")&&n.startsWith("libvulkan")){pick=n;break;}
+                                }
+                                if(pick==null)for(File sf:sub_files){
+                                    String n=sf.getName().toLowerCase();
+                                    if(sf.isFile()&&n.endsWith(".so")&&(n.contains("panvk")||n.contains("panfrost")||n.contains("freedreno")||n.contains("turnip"))){pick=sf.getName();break;}
+                                }
+                            }
+                            items[i]=pick!=null?files[i].getName()+"/"+pick:"";
+                        }
                     }
                 }
             }

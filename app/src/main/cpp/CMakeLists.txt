@@ -27,6 +27,11 @@ add_library(lang_System SHARED lang_System.cpp)
 add_library(hardware_ProcessorInfo SHARED hardware_ProcessorInfo.cpp)
 target_link_libraries(hardware_ProcessorInfo PRIVATE vulkan)
 
+# mali(panvk)自定义驱动依赖的libhardware.so空桩,输出文件名即libhardware.so,
+# soname随之匹配(SONAME属性会被android工具链忽略,故用OUTPUT_NAME)
+add_library(panvk_hwstub SHARED panvk_hwstub.cpp)
+set_target_properties(panvk_hwstub PROPERTIES OUTPUT_NAME "hardware")
+
 option(USE_NATIVE_INSTRUCTIONS "USE_NATIVE_INSTRUCTIONS makes rpcs3 compile with -march=native, which is useful for local builds, but not good for packages." OFF)
 option(WITH_LLVM "Enable usage of LLVM library" ON)
 option(BUILD_LLVM "Build LLVM from git submodule" ON)
@@ -97,5 +102,5 @@ target_sources(emu
 
 target_link_libraries(emu PRIVATE rpcs3_emu)
 target_link_libraries(emu PRIVATE 3rdparty::yaml-cpp 3rdparty::hidapi 3rdparty::libusb 3rdparty::wolfssl 3rdparty::libcurl 3rdparty::glslang 3rdparty::ffmpeg)
-target_link_libraries(emu PRIVATE android)
+target_link_libraries(emu PRIVATE android nativewindow)
 target_link_libraries(emu PRIVATE 3rdparty::fusion 3rdparty::adrenotools)

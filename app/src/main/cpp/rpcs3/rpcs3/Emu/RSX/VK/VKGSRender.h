@@ -69,6 +69,9 @@ private:
 	std::unique_ptr<vk::upscaler> m_upscaler;
 	output_scaling_mode m_output_scaling{output_scaling_mode::bilinear};
 
+	// ANB/gralloc呈现垂直翻转用的中转图(扫描出原点与渲染原点相反),按尺寸/格式缓存复用
+	std::unique_ptr<vk::viewable_image> m_present_flip_tmp;
+
 	std::unique_ptr<vk::buffer> m_cond_render_buffer;
 	u64 m_cond_render_sync_tag = 0;
 

@@ -63,5 +63,11 @@ namespace vk
     void init_instance_pfn(VkInstance instance);
     void init_device_pfn(VkDevice device);
 
+#if defined(ANDROID)
+    // mali(panvk)等Mesa自定义驱动无android WSI时为true:
+    // 实例/交换链退用VK_EXT_headless_surface(渲染管线可用,帧不上屏)
+    bool mesa_headless_surface_mode();
+#endif
+
 	inline VkBool32 to_bool32(bool x) { return x ? VK_TRUE : VK_FALSE; }
 }

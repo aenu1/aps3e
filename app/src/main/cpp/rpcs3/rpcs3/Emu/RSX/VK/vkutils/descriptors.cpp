@@ -611,15 +611,15 @@ namespace vk
 
 			if (valid)
 			{
-				vkUpdateDescriptorSets(*g_render_device, valid, m_pending_writes.data(), num_copies, m_pending_copies.data());
+			_vkUpdateDescriptorSets(*g_render_device, valid, m_pending_writes.data(), num_copies, m_pending_copies.data());
 			}
 		}
 		else if (num_copies)
 		{
-			vkUpdateDescriptorSets(*g_render_device, 0, nullptr, num_copies, m_pending_copies.data());
+		_vkUpdateDescriptorSets(*g_render_device, 0, nullptr, num_copies, m_pending_copies.data());
 		}
 #else
-		vkUpdateDescriptorSets(*g_render_device, num_writes, m_pending_writes.data(), num_copies, m_pending_copies.data());
+	_vkUpdateDescriptorSets(*g_render_device, num_writes, m_pending_writes.data(), num_copies, m_pending_copies.data());
 #endif
 
 		m_storage_cache_id++;

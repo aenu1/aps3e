@@ -789,7 +789,8 @@ public class Emulator extends aenu.emulator.Emulator
 	}
 	public boolean support_custom_driver(){
 		try {
-			return new File("/dev/kgsl-3d0").exists();
+			// kgsl-3d0: Adreno; mali0: Mali(kbase内核驱动,panvk自定义驱动使用)
+			return new File("/dev/kgsl-3d0").exists() || new File("/dev/mali0").exists();
 		}catch(Exception e){
 			return false;
 		}

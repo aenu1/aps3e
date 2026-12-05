@@ -314,7 +314,7 @@ namespace vk
 		if (!pipe_cache)
 		{
 			VkPipelineCacheCreateInfo drv_cache_info{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
-			vkCreatePipelineCache(*g_render_device, &drv_cache_info, nullptr, &g_pipeline_cache);
+			_vkCreatePipelineCache(*g_render_device, &drv_cache_info, nullptr, &g_pipeline_cache);
 		}
 		else
 		{
@@ -355,7 +355,7 @@ namespace vk
 
 		if (g_pipeline_cache)
 		{
-			vkDestroyPipelineCache(*g_render_device, g_pipeline_cache, nullptr);
+			_vkDestroyPipelineCache(*g_render_device, g_pipeline_cache, nullptr);
 			g_pipeline_cache = VK_NULL_HANDLE;
 		}
 	}
