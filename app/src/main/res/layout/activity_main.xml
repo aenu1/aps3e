@@ -16,15 +16,57 @@
 		android:theme="@style/ThemeOverlay.AppCompat.ActionBar"
 		app:popupTheme="@style/ThemeOverlay.AppCompat.Light" />
 
-	<ListView
+	<FrameLayout
 		android:layout_width="match_parent"
-		android:layout_height="match_parent"
-		android:id="@+id/game_list"/>
-	<TextView
-        android:id="@+id/game_list_is_empty"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:text="@string/empty_game_list"
-        android:gravity="center" />
-</LinearLayout>
+		android:layout_height="0dp"
+		android:layout_weight="1">
 
+		<androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+			android:id="@+id/swipe_refresh"
+			android:layout_width="match_parent"
+			android:layout_height="match_parent">
+
+			<FrameLayout
+				android:layout_width="match_parent"
+				android:layout_height="match_parent">
+
+				<!-- 竖屏：双列网格 -->
+				<GridView
+					android:id="@+id/game_list"
+					android:layout_width="match_parent"
+					android:layout_height="match_parent"
+					android:numColumns="2"
+					android:stretchMode="columnWidth"
+					android:horizontalSpacing="4dip"
+					android:verticalSpacing="4dip"
+					android:padding="4dip"
+					android:clipToPadding="false"/>
+
+				<!-- 横屏：单行横向滑动 -->
+				<HorizontalScrollView
+					android:id="@+id/game_row_scroll"
+					android:layout_width="match_parent"
+					android:layout_height="match_parent"
+					android:visibility="gone">
+
+					<LinearLayout
+						android:id="@+id/game_row"
+						android:layout_width="wrap_content"
+						android:layout_height="match_parent"
+						android:orientation="horizontal"
+						android:gravity="center_vertical"
+						android:padding="8dip"/>
+				</HorizontalScrollView>
+			</FrameLayout>
+		</androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+		<TextView
+			android:id="@+id/game_list_is_empty"
+			android:layout_width="match_parent"
+			android:layout_height="match_parent"
+			android:text="@string/empty_game_list"
+			android:gravity="center"
+			android:visibility="gone"/>
+	</FrameLayout>
+
+</LinearLayout>

@@ -1,15 +1,10 @@
-<menu xmlns:android="http://schemas.android.com/apk/res/android"
-	xmlns:app="http://schemas.android.com/apk/res-auto">
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
     <item
         android:id="@+id/menu_refresh_list"
-        android:title="@string/refresh_list"
-		android:icon="@drawable/ic_menu_refresh"
-		app:showAsAction="always"/>
+		android:title="@string/refresh_list"/>
 	<item
 		android:id="@+id/menu_settings"
-		android:title="@string/settings"
-		android:icon="@android:drawable/ic_menu_preferences"
-		app:showAsAction="always"/>
+		android:title="@string/settings"/>
 	<item
         android:id="@+id/menu_install_firmware"
         android:title="@string/install_firmware"/>
