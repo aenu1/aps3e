@@ -227,6 +227,8 @@ public class AboutActivity extends AppCompatActivity {
                 + "2.43(2026-10-05)\n"
                 + " *更新RPCS3版本\n"
                 + " *实现spuasmjit(还不完善)\n"
+                + "2.44(2026-12-08)\n"
+                + " *部分更新\n"
                 + " \n";
 
         return log;
